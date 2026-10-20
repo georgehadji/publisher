@@ -622,9 +622,12 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     stage that succeeds had its artifacts recorded, so `GET /v1/builds/:id/preflight`
     answered "pending" forever for a book preflight had refused. `StageError` now carries
     `artifacts`, `preflight` puts its report there, and `worker.py`'s `_on_stage_error`
-    records it. Warnings print as well as failures. The Temporal path still loses
-    `StageError` details at the activity boundary, a gap already documented for its error
-    kinds.
+    records it. Warnings print as well as failures. The Temporal path kept them too
+    since 2026-10-20: the activity raises a `StageError` as a non-retryable `ApplicationError`
+    carrying its kind, diagnostics and artifacts, the workflow adds the stage's name and the
+    outputs of the stages before it, and `worker_temporal` records them as the plain worker
+    does. Any other failure (a crash, a lost worker) is still `INTERNAL`, and a Temporal
+    build's stage rows are still written in one batch at the end, not as each stage finishes.
 - **Fonts — done (the house faces chosen 2026-09-24: GFS Didot, PN Katsoulidis, Minion
   Pro).** Before this, no book was set in its designed face. Every template asked for EB
   Garamond, it was installed nowhere, and the renderer silently substituted.
