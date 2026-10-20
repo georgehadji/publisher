@@ -18,6 +18,7 @@ body, exactly where `worker.py` already does `import stages` for the same
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -33,6 +34,9 @@ ORCHESTRATOR_TASK_QUEUE = "q.orchestrator"
 # what `StageError` held (kind, diagnostics, artifacts), so the build's record is
 # the same as on the Postgres path. `worker_temporal._stage_failure` reads it.
 STAGE_ERROR = "StageError"
+
+# Stages in this process run one at a time, in a thread (run_stage_activity).
+_ONE_STAGE_AT_A_TIME = threading.Lock()
 
 
 @dataclass
@@ -89,14 +93,21 @@ async def run_stage_activity(payload: StageActivityInput) -> StageActivityOutput
 
     cache_store = PostgresCacheStore(payload.database_url)
     try:
-        result, new_paths = run_single_stage(
-            payload.stage_name, registry,
-            build_id=payload.build_id,
-            resolved_inputs=resolved,
-            cas_root=payload.cas_root,
-            cache_store=cache_store,
-            allow_stub_engines=payload.allow_stub_engines,
-        )
+        # A stage is blocking code. On the event loop it would stall everything
+        # sharing it: the claim loop's lease renewal and progress polling
+        # (worker_temporal hosts both in one process). One at a time, as the
+        # loop made it, because stages were never written to overlap.
+        def run():
+            with _ONE_STAGE_AT_A_TIME:
+                return run_single_stage(
+                    payload.stage_name, registry,
+                    build_id=payload.build_id,
+                    resolved_inputs=resolved,
+                    cas_root=payload.cas_root,
+                    cache_store=cache_store,
+                    allow_stub_engines=payload.allow_stub_engines,
+                )
+        result, new_paths = await asyncio.to_thread(run)
     except StageError as e:
         # Temporal would flatten this to its class name and message, and retry it
         # without end: the kind, the diagnostics and a gate's verdict (preflight's
