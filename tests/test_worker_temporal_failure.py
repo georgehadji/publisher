@@ -68,3 +68,40 @@ def test_a_failure_with_no_finished_stages_records_only_the_failed_one():
     worker_temporal._record_failure(conn, "b1", "t1", get_registry(), ["preflight"], failure)
     assert [p[4] for s, p in conn.statements if "INSERT INTO build_stages" in s] == ["failed"]
     assert not any("INSERT INTO artifacts" in s for s, _ in conn.statements)
+
+
+def test_progress_records_each_finished_stage_once():
+    conn, registry = _Conn(), get_registry()
+    recorded: set[str] = set()
+    order = ["extract", "preflight"]
+    outputs = {"extract": worker_temporal.StageActivityOutput(**FINISHED)}
+    worker_temporal._record_outputs(conn, "b1", "t1", registry, order, outputs, recorded)
+    worker_temporal._record_outputs(conn, "b1", "t1", registry, order, outputs, recorded)
+    assert recorded == {"extract"}
+    assert [p[2] for s, p in conn.statements if "INSERT INTO build_stages" in s] == ["extract"]
+
+    # the failure path then adds only what progress had not recorded
+    worker_temporal._record_failure(conn, "b1", "t1", registry, order,
+                                    {**_details(), "message": "refused"}, recorded)
+    assert [p[2] for s, p in conn.statements if "INSERT INTO build_stages" in s] == ["extract", "preflight"]
+
+
+class _Handle:
+    def __init__(self, result=None, error=None):
+        self._result, self._error = result, error
+
+    async def query(self, _query):
+        if self._error:
+            raise self._error
+        return self._result
+
+
+def test_a_progress_poll_records_what_the_workflow_reports_and_survives_a_failed_query():
+    import asyncio
+    conn, registry, recorded = _Conn(), get_registry(), set()
+    done = {"extract": worker_temporal.StageActivityOutput(**FINISHED)}
+    asyncio.run(worker_temporal._record_progress(conn, "b1", "t1", registry, ["extract"], _Handle(done), recorded))
+    assert recorded == {"extract"}
+    asyncio.run(worker_temporal._record_progress(conn, "b1", "t1", registry, ["extract"],
+                                                 _Handle(error=RuntimeError("busy")), recorded))
+    assert recorded == {"extract"}

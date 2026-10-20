@@ -173,3 +173,40 @@ async def _a_refusing_stage_reaches_the_client_with_its_details_and_what_finishe
     assert details["stage"] == "preflight" and details["kind"] == "BAD_INPUT"
     assert list(details["completed"]) == ["extract"] and details["completed"]["extract"]["metrics"] == {"n": 1.0}
     assert calls == ["extract", "preflight"], "a refusal is not retried, and nothing runs after it"
+
+
+def test_the_completed_query_reports_stages_while_the_build_is_still_running():
+    asyncio.run(_the_completed_query_reports_stages_while_the_build_is_still_running())
+
+
+async def _the_completed_query_reports_stages_while_the_build_is_still_running():
+    from temporalio import activity as activity_module
+
+    release = asyncio.Event()
+
+    @activity_module.defn(name="run_stage_activity")
+    async def slow_second_stage(payload: StageActivityInput) -> StageActivityOutput:
+        if payload.stage_name == "preflight":
+            await release.wait()
+        return StageActivityOutput(new_artifact_paths={}, cache_hit=False, metrics={}, artifacts=[])
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(env.client, task_queue="q.orchestrator", workflows=[BuildWorkflow],
+                          activities=[slow_second_stage]):
+            handle = await env.client.start_workflow(
+                BuildWorkflow.run,
+                BuildWorkflowInput(build_id="b4", order=["extract", "preflight"], initial_inputs={},
+                                   cas_root="/data/cas", database_url="postgresql://unused/unused",
+                                   queue_by_stage={n: "q.orchestrator" for n in ("extract", "preflight")},
+                                   timeout_by_stage={"extract": 60, "preflight": 3600}),
+                id="wf-b4", task_queue="q.orchestrator")
+            seen: dict = {}
+            for _ in range(200):
+                seen = await handle.query(BuildWorkflow.completed)
+                if "extract" in seen:
+                    break
+                await asyncio.sleep(0.05)
+            assert list(seen) == ["extract"], "the first stage shows while the second is still running"
+            release.set()
+            final = await handle.result()
+    assert list(final) == ["extract", "preflight"]

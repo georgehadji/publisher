@@ -160,10 +160,19 @@ class BuildWorkflow:
     disagree between the original run and a later replay.
     """
 
+    def __init__(self) -> None:
+        self._results: dict[str, StageActivityOutput] = {}
+
+    @workflow.query
+    def completed(self) -> dict[str, StageActivityOutput]:
+        """The stages finished so far, so the caller can record each as it
+        completes instead of all at the end (live progress on the SSE feed)."""
+        return self._results
+
     @workflow.run
     async def run(self, input: BuildWorkflowInput) -> dict[str, StageActivityOutput]:
         artifact_paths: dict[str, str] = {}
-        results: dict[str, StageActivityOutput] = {}
+        results = self._results
         for stage_name in input.order:
             payload = StageActivityInput(
                 stage_name=stage_name,

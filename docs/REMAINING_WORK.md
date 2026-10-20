@@ -626,8 +626,10 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     since 2026-10-20: the activity raises a `StageError` as a non-retryable `ApplicationError`
     carrying its kind, diagnostics and artifacts, the workflow adds the stage's name and the
     outputs of the stages before it, and `worker_temporal` records them as the plain worker
-    does. Any other failure (a crash, a lost worker) is still `INTERNAL`, and a Temporal
-    build's stage rows are still written in one batch at the end, not as each stage finishes.
+    does. Any other failure (a crash, a lost worker) is still `INTERNAL`. A Temporal build's
+    stage rows are recorded as it runs, by polling the workflow's `completed` query every 5 s
+    (`PUBLISHER_TEMPORAL_PROGRESS_POLL_S`), so the SSE feed trails by up to that; their
+    duration is recorded as 0.
 - **Fonts — done (the house faces chosen 2026-09-24: GFS Didot, PN Katsoulidis, Minion
   Pro).** Before this, no book was set in its designed face. Every template asked for EB
   Garamond, it was installed nowhere, and the renderer silently substituted.
