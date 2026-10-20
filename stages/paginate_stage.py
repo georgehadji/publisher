@@ -493,12 +493,14 @@ def _font_files_salt(inputs: dict) -> str:
     worker's disk, so without this a changed or newly installed font was
     served the PDF rendered with the old one."""
     from publisher_prepress.fontvault import fontset_hash
-    return fontset_hash(requested_font_families(_stylesheet(inputs.get("css_path"))))
+    fonts = fontset_hash(requested_font_families(_stylesheet(inputs.get("css_path"))))
+    from stages.typst_stages import toolchain_versions
+    return f"{fonts}|{toolchain_versions()}"
 
 
 @stage(
     name="paginate",
-    version=24,  # v24: equations drawn by Typst as K-only SVG (stages/math_render.py). v23: the HTML carries MathML. v22: the drop cap is a floated span, not ::first-letter, which crashed weasyprint 70 when a chapter-opening paragraph was pushed to the next page (rendering.DROP_CAP). v21: a paragraph's `fit` sets its tracking (rendering.FIT_TRACKING, K2). v20: the pagemap names each paragraph (paraRanges[].ref) and the paragraphs behind a widow or runt (widowRefs, runtRefs) -- K1. v19: the cache key includes the font files' bytes (cache_salt). v18: fallback CSS from house_designspec (see design-compile v11); <html> takes the book's lang; paraRanges cap read from the pagemap schema. v17: fallback CSS: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v16: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
+    version=26,  # v26: numbered equations carry their number (rendering.py). v25: the cache key includes the pandoc and typst versions (typst_stages.toolchain_versions). v24: equations drawn by Typst as K-only SVG (stages/math_render.py). v23: the HTML carries MathML. v22: the drop cap is a floated span, not ::first-letter, which crashed weasyprint 70 when a chapter-opening paragraph was pushed to the next page (rendering.DROP_CAP). v21: a paragraph's `fit` sets its tracking (rendering.FIT_TRACKING, K2). v20: the pagemap names each paragraph (paraRanges[].ref) and the paragraphs behind a widow or runt (widowRefs, runtRefs) -- K1. v19: the cache key includes the font files' bytes (cache_salt). v18: fallback CSS from house_designspec (see design-compile v11); <html> takes the book's lang; paraRanges cap read from the pagemap schema. v17: fallback CSS: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v16: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
                  # v15: keep span: a paragraph's last two words (and its note calls) never split in print; a runt is a one-word last line under RUNT_MAX_FILL of the measure.
                  # v14: weasyprint 70 (URLFetcher subclass; footnote-policy keeps notes on their call page; 2400 s deadline).
                  # v9: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).

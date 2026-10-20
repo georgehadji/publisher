@@ -35,6 +35,7 @@ cut the trim box back in.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -265,7 +266,7 @@ def _furniture_typst(block: dict, body_size: float) -> tuple[str, str]:
 
 @stage(
     name="design-compile-typst",
-    version=15,   # v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    version=16,   # v16: the cache key includes the pandoc and typst versions (toolchain_versions). v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: none to its output; paginate-typst's rendering changed in this module.
@@ -470,6 +471,22 @@ end
 -- An endnote (W9): the CSS path draws its number from data-n; here it is
 -- written in, as Typst has no generated content.
 function Div(el)
+  if el.classes:includes("equation") and el.classes:includes("numbered") then
+    -- A numbered equation (rendering.py): the number sits at the right margin
+    -- while the equation keeps its centre; Typst has no generated content.
+    local n = number_of(el)
+    local block = el.content[1]
+    if block and (block.t == "Para" or block.t == "Plain") then
+      for _, inline in ipairs(block.content) do
+        if inline.t == "Math" then
+          local typ = pandoc.write(pandoc.Pandoc({pandoc.Plain({inline})}), "typst"):gsub("%s+$", "")
+          return pandoc.RawBlock("typst", "#block(width: 100%, breakable: false)[#place(right + horizon)[(" ..
+            n .. ")]" .. typ .. "]")
+        end
+      end
+    end
+    return el
+  end
   if el.classes:includes("endnote") then
     local first = el.content[1]
     if first and (first.t == "Para" or first.t == "Plain") then
@@ -619,10 +636,28 @@ def _typst_fonts(styles: str) -> tuple[list[str], list[str]]:
     return faces, [f for f in dict.fromkeys(fallbacks) if f not in faces]
 
 
+@functools.lru_cache(maxsize=1)
+def toolchain_versions() -> str:
+    """`--version` of the pandoc and typst that draw a book's equations
+    (stages/math_render.py) and the Typst path. A bump of either changes the drawn SVG, so it must
+    change the cache key. A binary that is not installed is "absent": the
+    stage then fails INFRA on a book with equations, and renders without them."""
+    out = []
+    for name, env in (("pandoc", "PUBLISHER_PANDOC_BIN"), ("typst", "PUBLISHER_TYPST_BIN")):
+        exe = os.environ.get(env) or shutil.which(name)
+        try:
+            ver = subprocess.run([exe, "--version"], capture_output=True, timeout=30, check=True).stdout
+            out.append(ver.decode("utf-8", "replace").splitlines()[0])
+        except (TypeError, OSError, subprocess.SubprocessError, IndexError):
+            out.append("absent")
+    return "|".join(out)
+
+
 def _font_files_salt(inputs: dict) -> str:
-    """Cache-key salt, as `paginate`'s: the bytes of every face this render embeds."""
+    """Cache-key salt, as `paginate`'s: the bytes of every face this render embeds,
+    and the pandoc and typst that set them."""
     faces, fallbacks = _typst_fonts(_typst_styles(inputs.get("typ_path")))
-    return fontset_hash(faces + fallbacks)
+    return f"{fontset_hash(faces + fallbacks)}|{toolchain_versions()}"
 
 
 def _pin_fonts(styles: str, dest: Path) -> list[str]:
@@ -654,7 +689,7 @@ def _pin_fonts(styles: str, dest: Path) -> list[str]:
 
 @stage(
     name="paginate-typst",
-    version=15,   # v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    version=16,   # v16: the cache key includes the pandoc and typst versions (toolchain_versions). v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: link hrefs are percent-encoded (rendering._safe_href).

@@ -202,3 +202,45 @@ def test_paint_another_typst_writes_is_refused_not_passed_as_rgb():
     for paint in ('fill="#000"', 'stroke="rgb(0,0,0)"', 'fill="black"', 'fill="#FF0000"'):
         with pytest.raises(ValueError):
             _k_only(f"<g {paint}/>")
+
+
+def _numbered_book() -> dict:
+    book = _book()
+    chapter = book["body"][0]["content"]
+    chapter[1]["attrs"] = {"numbered": True, "label": "sum 1"}
+    chapter.insert(2, {"type": "equation", "attrs": {"numbered": True}, "content": WAVE})
+    return book
+
+
+def test_numbered_equations_count_through_the_book_and_add_no_text():
+    book = _numbered_book()
+    html = ast_to_html(book)
+    assert 'id="eq-sum-1" data-n="1"' in html
+    assert html.count('<span class="eq-number" data-n=') == 2 and 'data-n="2"' in html
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def test_the_epub_of_a_numbered_equation_passes_its_own_text_check(tmp_path):
+    from stages.secondary_output_stages import epub
+    epub(_ctx(tmp_path), doc_path=_doc(tmp_path, _numbered_book()))
+
+
+def test_a_word_numbered_equation_is_numbered_by_the_renderer_and_passes_the_gate(tmp_path):
+    import docx
+    from lxml import etree
+    from publisher_ingest import docx_to_ast
+    ns = ('xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" '
+          'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"')
+    document = docx.Document()
+    body = document.element.body
+    for inner in ('<w:r><w:t>Energy is</w:t></w:r>',
+                  '<w:r><w:tab/></w:r><m:oMath><m:r><m:t>E=mc</m:t></m:r></m:oMath><w:r><w:tab/></w:r>'
+                  '<w:r><w:t>(1)</w:t></w:r>',
+                  '<w:r><w:t>as shown.</w:t></w:r>'):
+        body.insert(len(body) - 1, etree.fromstring(f"<w:p {ns}>{inner}</w:p>"))
+    path = tmp_path / "n.docx"
+    document.save(str(path))
+    book = docx_to_ast(path, store_media=lambda b, t, n: "0" * 64)
+    html = ast_to_html(book)
+    assert 'class="equation numbered"' in html and "(1)" not in html
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))

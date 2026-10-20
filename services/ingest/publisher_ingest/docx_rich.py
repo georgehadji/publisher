@@ -26,6 +26,7 @@ in `w:hyperlink`, and exposes neither footnote references nor drawings.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter
 from typing import Callable, Optional
 
@@ -274,6 +275,13 @@ def _inline_runs(
     Figures and text boxes come back wrapped in `{"__block__": ...}` for the
     caller to lift out -- the schema has no inline image or sidebar node.
     """
+    numbered = equation_numbering(para)
+    if numbered is not None:
+        o_math, label = numbered
+        attrs = {"numbered": True, **({"label": label} if label else {})}
+        return ([{"__block__": {"type": "equation", "attrs": attrs, "content": equation_mathml(o_math)},
+                  "__source__": EQUATION}], "")
+
     nodes: list[dict] = []
     source: list[str] = []
 
@@ -548,6 +556,52 @@ def _hidden(el: etree._Element) -> bool:
 EQUATION = "￼"
 
 
+# A number typed (or a SEQ field's result) after an equation: "(1)", "(2.3)", "(4a)".
+_EQUATION_NUMBER = re.compile(r"\(\d+(?:[.-]\d+)*[a-z]?\)")
+# Bookmarks Word makes for itself; any other name is the author's label.
+_WORD_BOOKMARKS = ("_Toc", "_GoBack")
+
+
+def equation_numbering(para: etree._Element) -> Optional[tuple[etree._Element, str]]:
+    """`(m:oMath, label)` when `para` is one equation and a number and nothing
+    else: space and tabs, the equation (displayed or inline), then "(n)".
+    Word has no numbered-equation object; this is how it is written, a number
+    on a right tab or a `SEQ Equation` field. The number is not text of the
+    book: the renderers number equations themselves, so the walk drops it and
+    the no-loss oracle (`source_texts`) does not count it. Anything else in the
+    paragraph, or a second equation, and it is ordinary text, kept whole.
+    The label is the paragraph's first bookmark Word did not make itself, or ""."""
+    equation = None
+    before: list[str] = []
+    after: list[str] = []
+    for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath"):
+        if next(el.iterancestors(f"{W}p")) is not para or _hidden(el):
+            continue
+        if el.tag == f"{M}oMath":
+            if any(True for _ in el.iterancestors(f"{M}oMath")):
+                continue
+            if equation is not None:
+                return None
+            equation = el
+        elif any(True for _ in el.iterancestors(f"{M}oMath")):
+            continue
+        elif el.tag == f"{W}t":
+            (after if equation is not None else before).append(el.text or "")
+        elif el.tag == f"{W}tab":
+            continue
+        else:
+            return None                      # a symbol or hyphen: not a plain number
+    if equation is None or "".join(before).strip():
+        return None
+    if not _EQUATION_NUMBER.fullmatch("".join(after).strip()):
+        return None
+    for mark in para.iter(f"{W}bookmarkStart"):
+        name = mark.get(f"{W}name") or ""
+        if name and not name.startswith(_WORD_BOOKMARKS) and len(name) <= 64:
+            return equation, name
+    return equation, ""
+
+
 def equation_mathml(o_math: etree._Element) -> str:
     """`m:oMath` as MathML, refused unless every character of the equation
     (`omml_text`, read off the XML) appears in the MathML's text, as often.
@@ -601,6 +655,9 @@ def source_texts(document) -> list[str]:
                 texts.extend(diagram_texts(ids, part))
         for para in root.iter(f"{W}p"):
             if _hidden(para):
+                continue
+            if equation_numbering(para) is not None:
+                texts.append(EQUATION)          # one numbered equation; its number is not text
                 continue
             chars: list[str] = []
             for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath"):

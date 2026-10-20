@@ -751,15 +751,22 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     RGB it reached the press as C72 M67 Y67 K88, and rich-black-text filters vector art out.
   - *EPUB*: MathML as is, with the `mathml` manifest property. *IDML* refuses a book with
     equations: ICML has none, and pandoc would flatten them to their characters.
-  - Not done: equation numbers and labels (the schema's `numbered`/`label` are unused), and
-    Word's legacy OLE equations (Equation 3.0, MathType), which ingest still counts as
+  - Equation numbers (2026-10-20): an `equation` with `attrs.numbered` is numbered through the
+    book and anchored `id="eq-<label>"`, in print (CSS and Typst) and EPUB. The number is drawn
+    from `data-n` (CSS `::before`, a Lua filter on the Typst path), not written into the HTML,
+    so the text gate never sees it; the EPUB number is generated content, which a screen
+    reader may skip. Ingest sets `numbered` (`ingest` v13) on a paragraph that is one equation and a
+    "(n)" (typed or a `SEQ` field's result), drops the number from the text and from the
+    no-loss oracle, and takes the first non-Word bookmark as the label. The book's own
+    numbers are replaced by a running count: a chapter-based "(2.3)" prints as the book's
+    next number. Other layouts (Word's `#(n)` inside the equation) stay as they were. Cross-references to a label are not built.
+  - Not done: Word's legacy OLE equations (Equation 3.0, MathType), which ingest still counts as
     `objects` and reports rather than converts.
   - Equations carry no text layer in the PDF: the CSS path places images (`alt=""`), and
     `pdftotext` drops the Typst path's math glyphs. Search and copy skip them; the EPUB's
     MathML is the accessible form.
-  - `paginate`'s cache key does not include the pandoc or typst version, though a book with
-    equations now depends on both. Both are pinned (`Dockerfile.worker`, CI), so it holds
-    until either is bumped.
+  - `paginate`'s cache key includes the pandoc and typst versions (`typst_stages.toolchain_versions`;
+    `paginate` and `paginate-typst` v25/v16), since a book with equations depends on both.
   - `corpus/word/word-equation.docx` (Word-built: fraction, sum, roots, matrix, functions,
     Greek, inline and displayed, one typed as a tracked change) runs ingest, the gate and
     both print paths.
