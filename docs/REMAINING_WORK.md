@@ -762,9 +762,11 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     next number. Other layouts (Word's `#(n)` inside the equation) stay as they were. Cross-references to a label are not built.
   - Not done: Word's legacy OLE equations (Equation 3.0, MathType), which ingest still counts as
     `objects` and reports rather than converts.
-  - Equations carry no text layer in the PDF: the CSS path places images (`alt=""`), and
-    `pdftotext` drops the Typst path's math glyphs. Search and copy skip them; the EPUB's
-    MathML is the accessible form.
+  - Text layer (2026-10-20): on the CSS path each drawn equation is followed by its own text
+    (what the gate verified) as a zero-size white 1pt run, so `pdftotext`, search and copy find
+    it (`paginate` v27). It sits where the picture ends, not under it, so a search highlight
+    lands at the equation's right edge. The Typst path still has none: `pdftotext` drops its
+    math glyphs. The EPUB's MathML is the accessible form.
   - `paginate`'s cache key includes the pandoc and typst versions (`typst_stages.toolchain_versions`;
     `paginate` and `paginate-typst` v25/v16), since a book with equations depends on both.
   - `corpus/word/word-equation.docx` (Word-built: fraction, sum, roots, matrix, functions,

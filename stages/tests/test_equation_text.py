@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -114,6 +115,11 @@ def test_the_css_path_draws_each_equation_in_black_ink_alone(tmp_path):
     assert (0, 0, 0, 100) in inks
     assert not [c for c in inks if c[3] > 50 and (c[0] or c[1] or c[2])], "rich black on the page"
 
+    # The pictures have no text; the hidden run after each is the PDF's text layer.
+    if shutil.which("pdftotext"):
+        text = subprocess.run(["pdftotext", "-enc", "UTF-8", str(path), "-"], capture_output=True, encoding="utf-8").stdout
+        assert "E=18ρgH2" in text and "∑i=1nxi" in text
+
 
 def test_math_render_lowers_an_inline_equation_by_its_depth(tmp_path):
     from stages.math_render import typeset_equations
@@ -127,7 +133,7 @@ def test_math_render_lowers_an_inline_equation_by_its_depth(tmp_path):
                        r'vertical-align: -([\d.]+)em" alt=""/>', html)
     assert inline and 0 < float(inline.group(2)) < float(inline.group(1))
     assert re.search(r'<div class="equation"><img class="math-display" src="math/[0-9a-f]{64}\.svg" '
-                     r'style="height: [\d.]+em" alt=""/></div>', html)
+                     r'style="height: [\d.]+em" alt=""/><span class="math-text"', html)
 
 
 @pytest.mark.skipif(not shutil.which("pandoc"), reason="pandoc is not installed")
