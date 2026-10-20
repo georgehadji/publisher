@@ -28,6 +28,7 @@ import zipfile
 from pathlib import Path
 
 from publisher_ingest.docx_to_ast import IngestError, docx_to_ast, drawings_dropped
+from publisher_ingest.ole_math import UnsupportedOle, mathml_from_odt, strip_math_copy
 from publisher_stages import (
     stage, StageCtx, StageResult, StageError, ErrorKind, Diagnostic,
     ArtifactRef as StageArtifactRef,
@@ -65,27 +66,19 @@ def _is_legacy_doc(source: Path) -> bool:
         return fh.read(8) == _OLE2_MAGIC
 
 
-def _convert_legacy_doc(source: Path, work_dir: Path) -> Path:
-    """Convert a legacy `.doc` to `.docx` with LibreOffice headless.
-
-    The conversion is not lossless in the way the rest of the pipeline is: it
-    is the point where a 1997 binary format becomes something the AST gate can
-    reason about. Everything downstream -- including ast-assemble's text
-    integrity check -- then runs against the CONVERTED document, so a
-    conversion that dropped text still fails the build; it just fails at the
-    gate rather than here.
-    """
+def _soffice(source: Path, fmt: str, work_dir: Path, what: str) -> Path:
+    """Run LibreOffice headless on `source`, converting it to `fmt`, and return
+    the converted file. `what` names the job in an error message."""
     soffice = (os.environ.get("PUBLISHER_SOFFICE_BIN")
                or shutil.which("soffice") or shutil.which("libreoffice"))
     if not soffice:
         raise StageError(
             kind=ErrorKind.INFRA,
-            message="uploaded manuscript is a legacy binary .doc, and LibreOffice "
-                    "('soffice') is not installed to convert it. Install LibreOffice "
-                    "on the worker, or upload the manuscript as .docx.",
+            message=f"{what} needs LibreOffice ('soffice'), which is not installed. Install it "
+                    "on the worker, or upload the manuscript without it.",
         )
 
-    out_dir = work_dir / "legacy-convert"
+    out_dir = work_dir / f"soffice-{fmt}"
     out_dir.mkdir(parents=True, exist_ok=True)
     # LibreOffice needs a WRITABLE user profile; the worker's rootfs is
     # read-only, so point it at the build's scratch dir instead of $HOME.
@@ -96,7 +89,7 @@ def _convert_legacy_doc(source: Path, work_dir: Path) -> Path:
         proc = subprocess.run(
             [soffice, "--headless", "--norestore", "--nolockcheck",
              f"-env:UserInstallation={user_profile.as_uri()}",
-             "--convert-to", "docx", "--outdir", str(out_dir), str(source)],
+             "--convert-to", fmt, "--outdir", str(out_dir), str(source)],
             capture_output=True, timeout=SOFFICE_TIMEOUT_S,
         )
     except OSError as e:
@@ -105,20 +98,53 @@ def _convert_legacy_doc(source: Path, work_dir: Path) -> Path:
     except subprocess.TimeoutExpired as e:
         raise StageError(
             kind=ErrorKind.INFRA,
-            message=f"LibreOffice .doc conversion timed out after "
-                    f"{SOFFICE_TIMEOUT_S}s",
+            message=f"LibreOffice ({what}) timed out after {SOFFICE_TIMEOUT_S}s",
         ) from e
 
-    converted = sorted(out_dir.glob("*.docx"))
+    converted = sorted(out_dir.glob(f"{source.stem}.{fmt}"))
     if proc.returncode != 0 or not converted:
         tail = (proc.stderr or b"").decode("utf-8", "replace").strip()[-1000:]
         raise StageError(
             kind=ErrorKind.BAD_INPUT,
-            message=f"LibreOffice could not convert the uploaded .doc to .docx "
-                    f"(exit {proc.returncode}): {tail or 'no output produced'}",
+            message=f"LibreOffice could not convert the upload ({what}; exit "
+                    f"{proc.returncode}): {tail or 'no output produced'}",
         )
-    print(f"  [ingest] legacy .doc -> {converted[0].name} via LibreOffice")
     return converted[0]
+
+
+def _convert_legacy_doc(source: Path, work_dir: Path) -> Path:
+    """Convert a legacy `.doc` to `.docx` with LibreOffice headless.
+
+    The conversion is not lossless in the way the rest of the pipeline is: it
+    is the point where a 1997 binary format becomes something the AST gate can
+    reason about. Everything downstream -- including ast-assemble's text
+    integrity check -- then runs against the CONVERTED document, so a
+    conversion that dropped text still fails the build; it just fails at the
+    gate rather than here.
+    """
+    converted = _soffice(source, "docx", work_dir, "a legacy binary .doc")
+    print(f"  [ingest] legacy .doc -> {converted.name} via LibreOffice")
+    return converted
+
+
+def _ole_equations(source: Path, work_dir: Path) -> list[str] | None:
+    """The MathML of a manuscript's Equation Editor / MathType equations, which
+    Word stores as OLE objects (a picture and bytes only MathType reads).
+    LibreOffice reads those bytes; see `publisher_ingest.ole_math`. None when
+    the manuscript holds none, so a book without them never starts LibreOffice."""
+    copy = work_dir / f"{source.stem}-ole.docx"
+    try:
+        count = strip_math_copy(source, copy)
+        if not count:
+            return None
+        found = mathml_from_odt(_soffice(copy, "odt", work_dir, "OLE equations"))
+    except UnsupportedOle as e:
+        raise StageError(kind=ErrorKind.BAD_INPUT, message=f"an OLE equation could not be converted: {e}") from e
+    if len(found) != count:
+        raise StageError(kind=ErrorKind.BAD_INPUT,
+                         message=f"the manuscript holds {count} OLE equations; LibreOffice found {len(found)}")
+    print(f"  [ingest] {count} OLE equation(s) -> MathML via LibreOffice")
+    return found
 
 
 def _check_zip_limits(source: Path) -> None:
@@ -189,7 +215,7 @@ def _check_zip_limits(source: Path) -> None:
     # v11: a heading or paragraph ingest doubts carries `confidence` -- a
     # bold sub-heading's, a title back matter folded in, a title-like
     # paragraph nobody styled (B6).
-    version=13,  # v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
+    version=14,  # v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
     inputs={"docx_path": "raw-docx/1"},
     outputs={"source": "raw-source/1"},
     root_inputs=["docx_path"],
@@ -255,7 +281,8 @@ def ingest(ctx: StageCtx, docx_path: str | None = None) -> StageResult:
         return str(cas.put(data, media_type=MediaType(media_type)).hash)
 
     try:
-        ast = docx_to_ast(source, manuscript_id=ctx.build_id, store_media=store_media)
+        ast = docx_to_ast(source, manuscript_id=ctx.build_id, store_media=store_media,
+                          ole_mathml=_ole_equations(source, Path(ctx.work_dir)))
     except IngestError as e:
         raise StageError(
             kind=ErrorKind.BAD_INPUT,

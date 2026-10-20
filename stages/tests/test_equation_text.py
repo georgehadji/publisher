@@ -250,3 +250,29 @@ def test_a_word_numbered_equation_is_numbered_by_the_renderer_and_passes_the_gat
     html = ast_to_html(book)
     assert 'class="equation numbered"' in html and "(1)" not in html
     assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def _soffice() -> str | None:
+    import os
+    return os.environ.get("PUBLISHER_SOFFICE_BIN") or shutil.which("soffice") or shutil.which("libreoffice")
+
+
+@pytest.mark.skipif(not _soffice(), reason="LibreOffice is not installed")
+def test_an_ole_equation_is_read_by_libreoffice_and_passes_the_print_gate(tmp_path, monkeypatch):
+    from publisher_ingest import docx_to_ast
+    from stages.ingest_stage import _ole_equations
+    monkeypatch.setenv("PUBLISHER_SOFFICE_BIN", _soffice())
+    word = Path(__file__).resolve().parents[2] / "corpus" / "word" / "word-ole-equation.docx"
+    found = _ole_equations(word, tmp_path)
+    assert found and "<mfrac>" in found[0]
+    book = docx_to_ast(word, store_media=lambda b, t, n: "0" * 64, ole_mathml=found)
+    assert "The energy is E=12mv2 here." in normalize_text(ast_text(book))
+    html = ast_to_html(book)
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def test_a_book_without_ole_equations_never_starts_libreoffice(tmp_path, monkeypatch):
+    from stages.ingest_stage import _ole_equations
+    monkeypatch.setenv("PUBLISHER_SOFFICE_BIN", str(tmp_path / "no-such-soffice"))
+    plain = Path(__file__).resolve().parents[2] / "corpus" / "word" / "word-equation.docx"
+    assert _ole_equations(plain, tmp_path) is None

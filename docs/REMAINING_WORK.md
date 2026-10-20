@@ -760,8 +760,13 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     no-loss oracle, and takes the first non-Word bookmark as the label. The book's own
     numbers are replaced by a running count: a chapter-based "(2.3)" prints as the book's
     next number. Other layouts (Word's `#(n)` inside the equation) stay as they were. Cross-references to a label are not built.
-  - Not done: Word's legacy OLE equations (Equation 3.0, MathType), which ingest still counts as
-    `objects` and reports rather than converts.
+  - Legacy OLE equations (2026-10-20, `ingest` v14): Equation 3.0 and MathType objects are read
+    by LibreOffice (`ole_math`; `libreoffice-math` is in the worker image), as MathML in
+    document order. **Not checked against the source**: the object holds a picture, not text,
+    so nothing but a reviewer compares the result with it. Tested on one object whose MTEF
+    LibreOffice itself wrote (`corpus/word/word-ole-equation.docx`), not on a file from Word or
+    MathType: add one. An equation in a text box or a note is refused; a book without OLE
+    equations never starts LibreOffice. The equation is inline (a `math` node), numbered or not.
   - Text layer (2026-10-20): on the CSS path each drawn equation is followed by its own text
     (what the gate verified) as a zero-size white 1pt run, so `pdftotext`, search and copy find
     it (`paginate` v27). It sits where the picture ends, not under it, so a search highlight

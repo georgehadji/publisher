@@ -25,6 +25,7 @@ in `w:hyperlink`, and exposes neither footnote references nor drawings.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import re
 from collections import Counter
@@ -32,6 +33,7 @@ from typing import Callable, Optional
 
 from lxml import etree
 
+from .ole_math import is_ole_equation
 from .omml import UnsupportedMath, omml_text, to_mathml
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -258,6 +260,24 @@ def diagram_texts(el: etree._Element, part) -> list[str]:
     return texts
 
 
+class OleQueue:
+    """The MathML of a manuscript's OLE equations (`ole_math`), in document order,
+    handed out as the walk meets each one. Held in a context variable so it
+    reaches `_inline_runs` without threading a parameter through every caller."""
+
+    def __init__(self, items) -> None:
+        self.items, self.taken = list(items), 0
+
+    def take(self) -> str:
+        if self.taken >= len(self.items):
+            raise UnsupportedContent("the manuscript holds more OLE equations than were converted")
+        self.taken += 1
+        return self.items[self.taken - 1]
+
+
+OLE_QUEUE: contextvars.ContextVar[Optional[OleQueue]] = contextvars.ContextVar("ole_queue", default=None)
+
+
 def _inline_runs(
     para: etree._Element, part, sink, footnote_refs: Optional[list],
     footnotes: Optional[dict] = None,
@@ -312,6 +332,9 @@ def _inline_runs(
                 # what the integrity gate is built to reject.
                 kind = "fn" if tag == f"{W}footnoteReference" else "en"
                 footnote_refs.append((f"{kind}:{child.get(f'{W}id')}", len(footnote_refs) + 1))
+            elif tag == f"{W}object" and OLE_QUEUE.get() is not None and is_ole_equation(child):
+                nodes.append({"type": "math", "content": OLE_QUEUE.get().take()})
+                source.append(EQUATION)
             elif tag in (f"{W}drawing", f"{W}pict", f"{W}object"):
                 figure = _figure_from_run(run, part, sink)
                 if figure is not None:
@@ -660,11 +683,15 @@ def source_texts(document) -> list[str]:
                 texts.append(EQUATION)          # one numbered equation; its number is not text
                 continue
             chars: list[str] = []
-            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath"):
+            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath", f"{W}object"):
                 # Only this paragraph's own text: a text box's paragraphs nest
                 # inside it and are counted on their own.
                 owner = next(el.iterancestors(f"{W}p"))
                 if owner is not para or _hidden(el):
+                    continue
+                if el.tag == f"{W}object":
+                    if OLE_QUEUE.get() is not None and is_ole_equation(el):
+                        chars.append(EQUATION)  # converted by LibreOffice (ole_math)
                     continue
                 maths = [a for a in el.iterancestors(f"{M}oMath")]
                 if el.tag == f"{M}oMath":
