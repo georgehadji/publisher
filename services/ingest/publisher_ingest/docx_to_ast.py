@@ -32,7 +32,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 import docx
 from docx.enum.style import WD_STYLE_TYPE
@@ -46,6 +46,8 @@ from .docx_rich import (
     _toggle_on,
     MediaNotStorable,
     MediaSink,
+    OLE_QUEUE,
+    OleQueue,
     UnsupportedContent,
     block_children,
     dropped_drawings,
@@ -293,7 +295,8 @@ def _is_page_boundary(p) -> bool:
 
 
 def read_blocks(
-    path: str | Path, *, store_media: MediaSink | None = None
+    path: str | Path, *, store_media: MediaSink | None = None,
+    ole_mathml: Sequence[str] | None = None,
 ) -> tuple[list[Block], list[str]]:
     """Read a DOCX into ordered blocks, plus every source string it contained.
 
@@ -301,7 +304,19 @@ def read_blocks(
     `_assert_no_text_lost` checks against. It comes from `docx_rich.source_texts`,
     a raw scan of the XML, NOT from the walk that builds `blocks`: fed by the
     walk, the check could only ever confirm the walk agreed with itself.
+
+    `ole_mathml`, when given, is the MathML of the manuscript's OLE equations in
+    document order (`ole_math`); without it they are reported, not converted.
     """
+    queue = OleQueue(ole_mathml) if ole_mathml is not None else None
+    token = OLE_QUEUE.set(queue)
+    try:
+        return _read_blocks(path, store_media, queue)
+    finally:
+        OLE_QUEUE.reset(token)
+
+
+def _read_blocks(path, store_media, queue):
     document = docx.Document(str(path))
     part = document.part
     # Style names resolved once. `Paragraph.style` re-derives the default style
@@ -371,6 +386,9 @@ def read_blocks(
             nodes = [{**nodes[0], "confidence": TITLE_LIKE_PARAGRAPH}]
         blocks.append(Block(text, style, is_heading, tuple(nodes), confidence))
 
+    if queue is not None and queue.taken != len(queue.items):
+        raise UnsupportedContent(f"{len(queue.items)} OLE equations were converted but the manuscript "
+                                 f"holds {queue.taken}")
     return blocks, sources
 
 
@@ -661,8 +679,11 @@ def docx_to_ast(
     language: str = "el-GR",
     manuscript_id: str | None = None,
     store_media: MediaSink | None = None,
+    ole_mathml: Sequence[str] | None = None,
 ) -> dict:
     """Convert a DOCX manuscript into an `ast/1` document.
+
+    `ole_mathml`: see `read_blocks`.
 
     `store_media` receives `(bytes, media_type, original_name)` for each
     embedded image and returns its sha256; the AST then references the image by
@@ -676,7 +697,7 @@ def docx_to_ast(
         raise IngestError(f"DOCX not found: {source}")
 
     try:
-        blocks, sources = read_blocks(source, store_media=store_media)
+        blocks, sources = read_blocks(source, store_media=store_media, ole_mathml=ole_mathml)
     except (MediaNotStorable, UnsupportedContent) as e:
         raise IngestError(str(e)) from e
     except etree.XMLSyntaxError as e:

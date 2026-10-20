@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -114,6 +115,11 @@ def test_the_css_path_draws_each_equation_in_black_ink_alone(tmp_path):
     assert (0, 0, 0, 100) in inks
     assert not [c for c in inks if c[3] > 50 and (c[0] or c[1] or c[2])], "rich black on the page"
 
+    # The pictures have no text; the hidden run after each is the PDF's text layer.
+    if shutil.which("pdftotext"):
+        text = subprocess.run(["pdftotext", "-enc", "UTF-8", str(path), "-"], capture_output=True, encoding="utf-8").stdout
+        assert "E=18ρgH2" in text and "∑i=1nxi" in text
+
 
 def test_math_render_lowers_an_inline_equation_by_its_depth(tmp_path):
     from stages.math_render import typeset_equations
@@ -127,7 +133,7 @@ def test_math_render_lowers_an_inline_equation_by_its_depth(tmp_path):
                        r'vertical-align: -([\d.]+)em" alt=""/>', html)
     assert inline and 0 < float(inline.group(2)) < float(inline.group(1))
     assert re.search(r'<div class="equation"><img class="math-display" src="math/[0-9a-f]{64}\.svg" '
-                     r'style="height: [\d.]+em" alt=""/></div>', html)
+                     r'style="height: [\d.]+em" alt=""/><span class="math-text"', html)
 
 
 @pytest.mark.skipif(not shutil.which("pandoc"), reason="pandoc is not installed")
@@ -193,7 +199,12 @@ def test_the_word_equations_run_the_real_stage_chain_on_both_engines(tmp_path):
         pytest.skip("the house face is not installed for the Typst half")
     styles = tmp_path / "styles.typ"
     styles.write_text(_emit_typst({**house_designspec(), "preferredEngine": "typst"}), encoding="utf-8")
-    assert paginate_typst(ctx, doc_path=doc_path, typ_path=str(styles)).metrics["page_count"] >= 1
+    typst = paginate_typst(ctx, doc_path=doc_path, typ_path=str(styles))
+    assert typst.metrics["page_count"] >= 1
+    if shutil.which("pdftotext"):
+        pdf = out(typst, "pdf")
+        text = subprocess.run(["pdftotext", "-enc", "UTF-8", pdf, "-"], capture_output=True, encoding="utf-8").stdout
+        assert "E=18ρgH2" in text or "=18ρgH2" in text     # the hidden run after an equation
 
 
 def test_paint_another_typst_writes_is_refused_not_passed_as_rgb():
@@ -202,3 +213,89 @@ def test_paint_another_typst_writes_is_refused_not_passed_as_rgb():
     for paint in ('fill="#000"', 'stroke="rgb(0,0,0)"', 'fill="black"', 'fill="#FF0000"'):
         with pytest.raises(ValueError):
             _k_only(f"<g {paint}/>")
+
+
+def _numbered_book() -> dict:
+    book = _book()
+    chapter = book["body"][0]["content"]
+    chapter[1]["attrs"] = {"numbered": True, "label": "sum 1"}
+    chapter.insert(2, {"type": "equation", "attrs": {"numbered": True}, "content": WAVE})
+    return book
+
+
+def test_numbered_equations_count_through_the_book_and_add_no_text():
+    book = _numbered_book()
+    html = ast_to_html(book)
+    assert 'id="eq-sum-1" data-n="1"' in html
+    assert html.count('<span class="eq-number" data-n=') == 2 and 'data-n="2"' in html
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def test_the_epub_of_a_numbered_equation_passes_its_own_text_check(tmp_path):
+    from stages.secondary_output_stages import epub
+    epub(_ctx(tmp_path), doc_path=_doc(tmp_path, _numbered_book()))
+
+
+def test_a_word_numbered_equation_is_numbered_by_the_renderer_and_passes_the_gate(tmp_path):
+    import docx
+    from lxml import etree
+    from publisher_ingest import docx_to_ast
+    ns = ('xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math" '
+          'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"')
+    document = docx.Document()
+    body = document.element.body
+    for inner in ('<w:r><w:t>Energy is</w:t></w:r>',
+                  '<w:r><w:tab/></w:r><m:oMath><m:r><m:t>E=mc</m:t></m:r></m:oMath><w:r><w:tab/></w:r>'
+                  '<w:r><w:t>(1)</w:t></w:r>',
+                  '<w:r><w:t>as shown.</w:t></w:r>'):
+        body.insert(len(body) - 1, etree.fromstring(f"<w:p {ns}>{inner}</w:p>"))
+    path = tmp_path / "n.docx"
+    document.save(str(path))
+    book = docx_to_ast(path, store_media=lambda b, t, n: "0" * 64)
+    html = ast_to_html(book)
+    assert 'class="equation numbered"' in html and "(1)" not in html
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def _soffice() -> str | None:
+    import os
+    return os.environ.get("PUBLISHER_SOFFICE_BIN") or shutil.which("soffice") or shutil.which("libreoffice")
+
+
+@pytest.mark.skipif(not _soffice(), reason="LibreOffice is not installed")
+def test_an_ole_equation_is_read_by_libreoffice_and_passes_the_print_gate(tmp_path, monkeypatch):
+    from publisher_ingest import docx_to_ast
+    from stages.ingest_stage import _ole_equations
+    monkeypatch.setenv("PUBLISHER_SOFFICE_BIN", _soffice())
+    word = Path(__file__).resolve().parents[2] / "corpus" / "word" / "word-ole-equation.docx"
+    found = _ole_equations(word, tmp_path)
+    assert found and "<mfrac>" in found[0]
+    book = docx_to_ast(word, store_media=lambda b, t, n: "0" * 64, ole_mathml=found)
+    assert "The energy is E=12mv2 here." in normalize_text(ast_text(book))
+    html = ast_to_html(book)
+    assert normalize_text(extract_text_from_html(html)) == normalize_text(ast_text(book))
+
+
+def test_a_book_without_ole_equations_never_starts_libreoffice(tmp_path, monkeypatch):
+    from stages.ingest_stage import _ole_equations
+    monkeypatch.setenv("PUBLISHER_SOFFICE_BIN", str(tmp_path / "no-such-soffice"))
+    plain = Path(__file__).resolve().parents[2] / "corpus" / "word" / "word-equation.docx"
+    assert _ole_equations(plain, tmp_path) is None
+
+
+def test_the_typst_path_numbers_an_equation_and_adds_its_text_layer(tmp_path):
+    if not TOOLS or not shutil.which("pdftotext"):
+        pytest.skip("pandoc, typst or pdftotext is not installed")
+    from publisher_prepress.fontvault import locate_font
+    from stages.typst_stages import _emit_typst, paginate_typst
+    from templates import house_designspec
+    if locate_font("GFS Didot", "regular") is None:
+        pytest.skip("the house face is not installed")
+    ctx = _ctx(tmp_path)
+    styles = tmp_path / "styles.typ"
+    styles.write_text(_emit_typst({**house_designspec(), "preferredEngine": "typst"}), encoding="utf-8")
+    result = paginate_typst(ctx, doc_path=_doc(tmp_path, _numbered_book()), typ_path=str(styles))
+    digest = next(a.hash for a in result.artifacts if a.kind == "pdf")
+    pdf = str(next(Path(ctx.cas_root).rglob(digest)))
+    text = subprocess.run(["pdftotext", "-enc", "UTF-8", pdf, "-"], capture_output=True, encoding="utf-8").stdout
+    assert "(1)" in text and "(2)" in text and "∑i=1nxi" in text

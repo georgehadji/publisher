@@ -67,6 +67,9 @@ aside[epub|type~='footnote'] { font-size: 0.85em; }
 aside[epub|type~='footnote'] p { text-indent: 0; }
 .small-caps { font-variant: small-caps; }
 div.equation { text-align: center; margin: 0.5em 0; }
+div.equation.numbered { position: relative; }
+div.equation .eq-number { position: absolute; right: 0; }
+div.equation .eq-number::before { content: "(" attr(data-n) ")"; }
 """
 
 MATHML_NS = "http://www.w3.org/1998/Math/MathML"

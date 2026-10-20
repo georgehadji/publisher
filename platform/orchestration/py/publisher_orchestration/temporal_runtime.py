@@ -18,15 +18,21 @@ body, exactly where `worker.py` already does `import stages` for the same
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from typing import Any
 
 from temporalio import activity, workflow
 from temporalio.client import Client
+from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.worker import Worker
 
 ORCHESTRATOR_TASK_QUEUE = "q.orchestrator"
+
+# `ApplicationError.type` of a stage that refused or failed: its details carry
+# what `StageError` held (kind, diagnostics, artifacts), so the build's record is
+# the same as on the Postgres path. `worker_temporal._stage_failure` reads it.
+STAGE_ERROR = "StageError"
 
 
 @dataclass
@@ -67,7 +73,7 @@ async def run_stage_activity(payload: StageActivityInput) -> StageActivityOutput
     import stages  # noqa: F401 -- registration side effect, same as worker.py
     from publisher_cache import PostgresCacheStore
     from publisher_exec import run_single_stage
-    from publisher_stages import get_registry
+    from publisher_stages import StageError, get_registry
 
     registry = get_registry()
     decl = registry.get(payload.stage_name)
@@ -82,14 +88,28 @@ async def run_stage_activity(payload: StageActivityInput) -> StageActivityOutput
             resolved[param_name] = payload.artifact_paths[schema_id]
 
     cache_store = PostgresCacheStore(payload.database_url)
-    result, new_paths = run_single_stage(
-        payload.stage_name, registry,
-        build_id=payload.build_id,
-        resolved_inputs=resolved,
-        cas_root=payload.cas_root,
-        cache_store=cache_store,
-        allow_stub_engines=payload.allow_stub_engines,
-    )
+    try:
+        result, new_paths = run_single_stage(
+            payload.stage_name, registry,
+            build_id=payload.build_id,
+            resolved_inputs=resolved,
+            cas_root=payload.cas_root,
+            cache_store=cache_store,
+            allow_stub_engines=payload.allow_stub_engines,
+        )
+    except StageError as e:
+        # Temporal would flatten this to its class name and message, and retry it
+        # without end: the kind, the diagnostics and a gate's verdict (preflight's
+        # report) are what the build's record needs, and the stage is
+        # deterministic, so there is nothing to retry.
+        raise ApplicationError(
+            e.message,
+            {"kind": e.kind.value,
+             "diagnostics": [d.to_dict() for d in e.diagnostics],
+             "artifacts": [{"kind": a.kind, "hash": a.hash, "media_type": a.media_type, "size": a.size}
+                           for a in e.artifacts]},
+            type=STAGE_ERROR, non_retryable=True,
+        ) from e
     return StageActivityOutput(
         new_artifact_paths=new_paths,
         cache_hit=result.cache_hit,
@@ -140,10 +160,19 @@ class BuildWorkflow:
     disagree between the original run and a later replay.
     """
 
+    def __init__(self) -> None:
+        self._results: dict[str, StageActivityOutput] = {}
+
+    @workflow.query
+    def completed(self) -> dict[str, StageActivityOutput]:
+        """The stages finished so far, so the caller can record each as it
+        completes instead of all at the end (live progress on the SSE feed)."""
+        return self._results
+
     @workflow.run
     async def run(self, input: BuildWorkflowInput) -> dict[str, StageActivityOutput]:
         artifact_paths: dict[str, str] = {}
-        results: dict[str, StageActivityOutput] = {}
+        results = self._results
         for stage_name in input.order:
             payload = StageActivityInput(
                 stage_name=stage_name,
@@ -154,13 +183,27 @@ class BuildWorkflow:
                 database_url=input.database_url,
             )
             queue = input.queue_by_stage.get(stage_name, "q.default")
-            output: StageActivityOutput = await workflow.execute_activity(
-                run_stage_activity,
-                payload,
-                task_queue=queue,
-                start_to_close_timeout=timedelta(
-                    seconds=input.timeout_by_stage[stage_name] + ACTIVITY_TIMEOUT_MARGIN_S),
-            )
+            try:
+                output: StageActivityOutput = await workflow.execute_activity(
+                    run_stage_activity,
+                    payload,
+                    task_queue=queue,
+                    start_to_close_timeout=timedelta(
+                        seconds=input.timeout_by_stage[stage_name] + ACTIVITY_TIMEOUT_MARGIN_S),
+                )
+            except ActivityError as e:
+                cause = e.cause
+                if not (isinstance(cause, ApplicationError) and cause.type == STAGE_ERROR):
+                    raise
+                # Name the stage and hand back what finished before it: the
+                # caller records stages only from a workflow's result, which a
+                # failed workflow does not have.
+                raise ApplicationError(
+                    cause.message,
+                    {**cause.details[0], "stage": stage_name,
+                     "completed": {k: asdict(v) for k, v in results.items()}},
+                    type=STAGE_ERROR, non_retryable=True,
+                ) from e
             results[stage_name] = output
             artifact_paths.update(output.new_artifact_paths)
         return results
@@ -208,6 +251,7 @@ async def run_workers(
 
 __all__ = [
     "ORCHESTRATOR_TASK_QUEUE",
+    "STAGE_ERROR",
     "StageActivityInput",
     "StageActivityOutput",
     "run_stage_activity",

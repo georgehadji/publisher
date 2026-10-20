@@ -18,6 +18,7 @@ equality of output.
 from __future__ import annotations
 
 import html as _html
+import re
 import unicodedata
 
 # The house 5.00mm baseline -- see design_compile_stage.py's original comment:
@@ -417,6 +418,7 @@ class _EndnoteQueue:
 
     def __init__(self) -> None:
         self.endnote_count = 0
+        self.equation_count = 0
         self.pending: list[tuple[int, dict]] = []
 
     def endnote_call(self, node: dict) -> str:
@@ -632,7 +634,20 @@ def _render_content(content: list, notes: "EpubNotes | PrintNotes | None" = None
         elif ntype == "equation":
             # Re-serialized from the parsed MathML, never copied: the stored
             # string is checked against publisher_structure.mathml's allowlist.
-            parts.append(f'<div class="equation">{mathml.render(node["content"], display=True)}</div>')
+            body = mathml.render(node["content"], display=True)
+            attrs = node.get("attrs") or {}
+            if attrs.get("numbered"):
+                # Numbered through the book in reading order. The number is
+                # drawn from data-n by CSS, like a note call: it is not source
+                # text, so the integrity gate must not see it in the HTML.
+                notes.equation_count += 1
+                n = notes.equation_count
+                label = re.sub(r"[^A-Za-z0-9_.-]", "-", attrs.get("label", ""))
+                anchor = f' id="eq-{label}"' if label else ""
+                parts.append(f'<div class="equation numbered"{anchor} data-n="{n}">'
+                             f'<span class="eq-number" data-n="{n}"></span>{body}</div>')
+            else:
+                parts.append(f'<div class="equation">{body}</div>')
 
         elif ntype == "dialogue":
             speaker = (node.get("attrs") or {}).get("speaker", "")
@@ -1116,6 +1131,9 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         f"  margin: {leading / 2:g}pt 0;",
         "  break-inside: avoid;",
         "}",
+        "div.equation.numbered { position: relative; }",
+        "div.equation .eq-number { position: absolute; right: 0; top: 50%; transform: translateY(-50%); }",
+        'div.equation .eq-number::before { content: "(" attr(data-n) ")"; }',
         "img.math, img.math-display { max-width: 100%; }",
         "",
     ])

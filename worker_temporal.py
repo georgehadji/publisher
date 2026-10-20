@@ -35,18 +35,17 @@ PUBLISHER_TEMPORAL_ROLE selects what this process does:
                      these with different queue sets, scaled independently.
 
 KNOWN, DOCUMENTED FIRST-CUT GAPS (not hidden):
-- Per-stage build_stages/artifacts rows are recorded in ONE BATCH when the
-  workflow finishes, not incrementally as each stage completes -- GET
-  /v1/builds/:id/events (SSE) will not show live per-stage progress for a
-  Temporal-path build the way it does for the Postgres path.
-- A Temporal-path failure is always recorded as error_kind='INTERNAL',
-  never reclassified back to the original StageError.kind (BAD_INPUT,
-  TIMEOUT, ...) -- that needs a custom Temporal failure converter to round-
-  trip StageError's fields through activity failure serialization, which is
-  a real follow-up, not required to prove per-capability dispatch works.
-Neither gap affects correctness of the build itself or of queue routing --
-both are about how much detail this path surfaces back to Postgres/the API
-while the build (or its failure) is in flight.
+- Per-stage build_stages/artifacts rows are recorded by polling the workflow's
+  `completed` query every PROGRESS_POLL_S (5 s), not the moment a stage ends,
+  so GET /v1/builds/:id/events (SSE) trails a Temporal-path build by up to that.
+  A stage's duration is recorded as 0 (the workflow does not time it).
+- A failure that is not a StageError (a crash, a lost worker) is recorded
+  as error_kind='INTERNAL'. A StageError keeps its kind, its diagnostics and a
+  gate's verdict: the activity raises it as an ApplicationError carrying them
+  (`temporal_runtime.STAGE_ERROR`), and `_stage_failure` reads them back.
+The first gap does not affect correctness of the build itself or of queue
+routing -- it is about how much detail this path surfaces back to Postgres/the
+API while the build is in flight.
 
 WHAT IS NOT A GAP: build lease renewal. `_run_build_via_temporal` polls the
 workflow handle with a bounded timeout in a loop specifically so it can call
@@ -65,6 +64,7 @@ import os
 import random
 import signal
 import sys
+import time
 from pathlib import Path
 
 import psycopg2
@@ -80,8 +80,10 @@ import worker  # reuse claim/lease/record/fail helpers -- see module docstring
 from publisher_exec import plan
 from publisher_stages import Diagnostic, ErrorKind, StageError, build_registry
 from publisher_orchestration import discover_queues, ORCHESTRATOR_TASK_QUEUE
-from publisher_orchestration.temporal_runtime import BuildWorkflow, BuildWorkflowInput, run_workers
+from publisher_orchestration.temporal_runtime import (
+    STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityOutput, run_workers)
 from temporalio.client import Client
+from temporalio.exceptions import ApplicationError
 
 # Same env-parsed flag worker.py's own module scope reads -- both entry
 # points must agree on whether idml is registered, since they may run
@@ -92,6 +94,10 @@ stages.import_idml_if_requested(
 
 TEMPORAL_ADDRESS = os.environ.get("PUBLISHER_TEMPORAL_ADDRESS", "temporal:7233")
 TEMPORAL_NAMESPACE = os.environ.get("PUBLISHER_TEMPORAL_NAMESPACE", "default")
+# How often a running build's finished stages are recorded (and, every
+# worker.LEASE_RENEW_S, its lease renewed).
+PROGRESS_POLL_S = float(os.environ.get("PUBLISHER_TEMPORAL_PROGRESS_POLL_S", "5"))
+
 ROLE = os.environ.get("PUBLISHER_TEMPORAL_ROLE", "all").strip().lower()
 _QUEUES_ENV = os.environ.get("PUBLISHER_TEMPORAL_QUEUES", "").strip()
 
@@ -101,6 +107,70 @@ _QUEUES_ENV = os.environ.get("PUBLISHER_TEMPORAL_QUEUES", "").strip()
 
 def _queues_from_env() -> list[str]:
     return [q.strip() for q in _QUEUES_ENV.split(",") if q.strip()]
+
+
+def _stage_failure(exc: BaseException) -> dict | None:
+    """What a refusing stage's `ApplicationError` carried (`publisher_orchestration.
+    temporal_runtime.run_stage_activity`), with its stage name, message and the
+    outputs of the stages before it; None for any other failure."""
+    while exc is not None:
+        if isinstance(exc, ApplicationError) and exc.type == STAGE_ERROR and exc.details:
+            return {**exc.details[0], "message": exc.message}
+        exc = exc.__cause__
+    return None
+
+
+def _record_outputs(conn, build_id: str, tenant_id: str, registry, order: list[str], results: dict,
+                    recorded: set[str] | None = None) -> None:
+    """Record each finished stage not yet in `recorded` (and add it there)."""
+    recorded = set() if recorded is None else recorded
+    for stage_name in order:
+        output = results.get(stage_name)
+        if output is None or stage_name in recorded:
+            continue
+        recorded.add(stage_name)
+        decl = registry.get(stage_name)
+        worker._record_stage(
+            conn, build_id, tenant_id, stage_name, decl.version,
+            "completed", output.cache_hit, 0, output.metrics,
+            [Diagnostic.from_dict(w) for w in output.warnings],
+        )
+        for art in output.artifacts:
+            worker._record_artifact(
+                conn, build_id, tenant_id, art["kind"],
+                decl.outputs.get(art["kind"], ""), art["hash"],
+                art["media_type"], art["size"],
+            )
+
+
+def _record_failure(conn, build_id: str, tenant_id: str, registry, order: list[str], failure: dict,
+                    recorded: set[str] | None = None) -> None:
+    _record_outputs(conn, build_id, tenant_id, registry, order,
+                    {k: StageActivityOutput(**v) for k, v in failure["completed"].items()}, recorded)
+    decl = registry.get(failure["stage"])
+    worker._record_stage(
+        conn, build_id, tenant_id, failure["stage"], decl.version, "failed", False, 0,
+        {"error_kind": failure["kind"], "error": failure["message"]},
+        [Diagnostic.from_dict(d) for d in failure["diagnostics"]],
+    )
+    for art in failure["artifacts"]:
+        worker._record_artifact(conn, build_id, tenant_id, art["kind"],
+                                decl.outputs.get(art["kind"], ""), art["hash"],
+                                art["media_type"], art["size"])
+
+
+async def _record_progress(conn, build_id: str, tenant_id: str, registry, order: list[str], handle,
+                           recorded: set[str]) -> None:
+    """Record the stages the running workflow has finished since the last look,
+    so the SSE feed and GET /v1/builds/:id follow the build. Best effort: a
+    query that fails (the workflow is between tasks, the server is busy) only
+    means the next poll, or the end of the build, records them."""
+    try:
+        done = await handle.query(BuildWorkflow.completed)
+    except Exception as e:
+        worker._log_info("progress query failed", error=f"{type(e).__name__}: {e}")
+        return
+    _record_outputs(conn, build_id, tenant_id, registry, order, done, recorded)
 
 
 async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
@@ -147,38 +217,36 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
         id=f"build-{build_id}", task_queue=ORCHESTRATOR_TASK_QUEUE,
     )
 
+    recorded: set[str] = set()
+    last_renewal = time.monotonic()
     try:
         while True:
             try:
                 results = await asyncio.wait_for(
-                    asyncio.shield(handle.result()), timeout=worker.LEASE_RENEW_S,
+                    asyncio.shield(handle.result()), timeout=PROGRESS_POLL_S,
                 )
                 break
             except asyncio.TimeoutError:
-                worker._renew_lease(conn, build_id)
+                if time.monotonic() - last_renewal >= worker.LEASE_RENEW_S:
+                    worker._renew_lease(conn, build_id)
+                    last_renewal = time.monotonic()
+                await _record_progress(conn, build_id, tenant_id, registry, execution_plan.order,
+                                       handle, recorded)
     except Exception as e:
-        # Known gap (module docstring): every Temporal-path failure records
-        # as INTERNAL, not reclassified back to the original StageError.kind.
-        worker._fail(conn, build_id, worker.INTERNAL, f"{type(e).__name__}: {e}")
-        worker._log_info("build failed via temporal workflow", error=str(e))
+        failure = _stage_failure(e)
+        if failure is None:
+            worker._fail(conn, build_id, worker.INTERNAL, f"{type(e).__name__}: {e}")
+            worker._log_info("build failed via temporal workflow", error=str(e))
+            return
+        # A stage refused or failed: record what the Postgres path does -- the
+        # stages that finished, a failed row for this one with its diagnostics,
+        # and a gate's verdict (preflight's report) -- then the build's own kind.
+        _record_failure(conn, build_id, tenant_id, registry, execution_plan.order, failure, recorded)
+        worker._fail(conn, build_id, failure["kind"], failure["message"])
+        worker._log_info("build failed", error_kind=failure["kind"], error=failure["message"])
         return
 
-    # Known gap (module docstring): recorded in one batch here, not
-    # incrementally as each stage finished -- no live SSE progress yet.
-    for stage_name in execution_plan.order:
-        output = results[stage_name]
-        decl = registry.get(stage_name)
-        worker._record_stage(
-            conn, build_id, tenant_id, stage_name, decl.version,
-            "completed", output.cache_hit, 0, output.metrics,
-            [Diagnostic.from_dict(w) for w in output.warnings],
-        )
-        for art in output.artifacts:
-            worker._record_artifact(
-                conn, build_id, tenant_id, art["kind"],
-                decl.outputs.get(art["kind"], ""), art["hash"],
-                art["media_type"], art["size"],
-            )
+    _record_outputs(conn, build_id, tenant_id, registry, execution_plan.order, results, recorded)
 
     with conn.cursor() as cur:
         cur.execute(

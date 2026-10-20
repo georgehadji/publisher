@@ -622,9 +622,14 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     stage that succeeds had its artifacts recorded, so `GET /v1/builds/:id/preflight`
     answered "pending" forever for a book preflight had refused. `StageError` now carries
     `artifacts`, `preflight` puts its report there, and `worker.py`'s `_on_stage_error`
-    records it. Warnings print as well as failures. The Temporal path still loses
-    `StageError` details at the activity boundary, a gap already documented for its error
-    kinds.
+    records it. Warnings print as well as failures. The Temporal path kept them too
+    since 2026-10-20: the activity raises a `StageError` as a non-retryable `ApplicationError`
+    carrying its kind, diagnostics and artifacts, the workflow adds the stage's name and the
+    outputs of the stages before it, and `worker_temporal` records them as the plain worker
+    does. Any other failure (a crash, a lost worker) is still `INTERNAL`. A Temporal build's
+    stage rows are recorded as it runs, by polling the workflow's `completed` query every 5 s
+    (`PUBLISHER_TEMPORAL_PROGRESS_POLL_S`), so the SSE feed trails by up to that; their
+    duration is recorded as 0.
 - **Fonts — done (the house faces chosen 2026-09-24: GFS Didot, PN Katsoulidis, Minion
   Pro).** Before this, no book was set in its designed face. Every template asked for EB
   Garamond, it was installed nowhere, and the renderer silently substituted.
@@ -751,15 +756,30 @@ rendered **858 pages**. Two real bugs surfaced, both fixed:
     RGB it reached the press as C72 M67 Y67 K88, and rich-black-text filters vector art out.
   - *EPUB*: MathML as is, with the `mathml` manifest property. *IDML* refuses a book with
     equations: ICML has none, and pandoc would flatten them to their characters.
-  - Not done: equation numbers and labels (the schema's `numbered`/`label` are unused), and
-    Word's legacy OLE equations (Equation 3.0, MathType), which ingest still counts as
-    `objects` and reports rather than converts.
-  - Equations carry no text layer in the PDF: the CSS path places images (`alt=""`), and
-    `pdftotext` drops the Typst path's math glyphs. Search and copy skip them; the EPUB's
-    MathML is the accessible form.
-  - `paginate`'s cache key does not include the pandoc or typst version, though a book with
-    equations now depends on both. Both are pinned (`Dockerfile.worker`, CI), so it holds
-    until either is bumped.
+  - Equation numbers (2026-10-20): an `equation` with `attrs.numbered` is numbered through the
+    book and anchored `id="eq-<label>"`, in print (CSS and Typst) and EPUB. The number is drawn
+    from `data-n` (CSS `::before`, a Lua filter on the Typst path), not written into the HTML,
+    so the text gate never sees it; the EPUB number is generated content, which a screen
+    reader may skip. Ingest sets `numbered` (`ingest` v13) on a paragraph that is one equation and a
+    "(n)" (typed or a `SEQ` field's result), drops the number from the text and from the
+    no-loss oracle, and takes the first non-Word bookmark as the label. The book's own
+    numbers are replaced by a running count: a chapter-based "(2.3)" prints as the book's
+    next number. Other layouts (Word's `#(n)` inside the equation) stay as they were. Cross-references to a label are not built.
+  - Legacy OLE equations (2026-10-20, `ingest` v14): Equation 3.0 and MathType objects are read
+    by LibreOffice (`ole_math`; `libreoffice-math` is in the worker image), as MathML in
+    document order. **Not checked against the source**: the object holds a picture, not text,
+    so nothing but a reviewer compares the result with it. Tested on one object whose MTEF
+    LibreOffice itself wrote (`corpus/word/word-ole-equation.docx`), not on a file from Word or
+    MathType: add one. An equation in a text box or a note is refused; a book without OLE
+    equations never starts LibreOffice. The equation is inline (a `math` node), numbered or not.
+  - Text layer (2026-10-20): each drawn equation is followed by its own text (what the gate
+    verified) as a zero-size white 1pt run, so `pdftotext`, search and copy find it: `paginate`
+    v27 (CSS path, after the picture) and `paginate-typst` v17 (a Lua filter on an `eq-text` span
+    that `_with_text_layer` wraps round each `<math>`; `place` instead of `box` inside a numbered
+    equation, which a box would make a line taller). It sits where the equation ends, so a
+    search highlight lands at its right edge. The EPUB's MathML is the accessible form.
+  - `paginate`'s cache key includes the pandoc and typst versions (`typst_stages.toolchain_versions`;
+    `paginate` and `paginate-typst` v25/v16), since a book with equations depends on both.
   - `corpus/word/word-equation.docx` (Word-built: fraction, sum, roots, matrix, functions,
     Greek, inline and displayed, one typed as a tracked change) runs ingest, the gate and
     both print paths.

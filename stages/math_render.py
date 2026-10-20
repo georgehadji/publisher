@@ -16,19 +16,28 @@ becomes an SVG, and the `<math>` an `<img>` of it.
   see in vector art. A colour that is not a neutral grey is refused.
 
 The integrity gate runs before this, on `extract`'s HTML, which still carries
-the MathML: nothing here changes the book's text.
+the MathML: nothing here changes the book's text. Each picture is followed by
+that same text as a hidden run (_TEXT_LAYER), so the PDF carries a text layer.
 """
 
 from __future__ import annotations
 
 import hashlib
+import html as _html
 import json
 import re
 from pathlib import Path
 
+from publisher_structure.mathml import math_text
 from stages.rendering import MATH_FONT, black_plate
 
 EM_PT = 10.0
+# The picture has no text, so the equation's own text (what the gate verified)
+# follows it as a zero-size, white, 1pt run: search and copy find it, the page
+# shows nothing. shortcut: it sits where the picture ends, not under it, so a
+# search highlight lands at the equation's right edge; overlay it if that matters.
+_TEXT_LAYER = ("display:inline-block;width:0;height:0;overflow:visible;white-space:nowrap;"
+               "color:#fff;font-size:1pt;line-height:0")
 _OPEN = '<math xmlns="http://www.w3.org/1998/Math/MathML"'
 MATH = re.compile(re.escape(_OPEN) + r'( display="block")?>.*?</math>', re.S)
 _SPLIT = "EQUATIONSPLIT"
@@ -109,7 +118,8 @@ def typeset_equations(html: str, work: Path, *, pandoc: str, typst: str, run) ->
         if not display:
             style += f"; vertical-align: {-(metric['h'] - metric['up']) / EM_PT:.4f}em"
         cls = "math-display" if display else "math"
-        images[mathml] = f'<img class="{cls}" src="{name}" style="{style}" alt=""/>'
+        images[mathml] = (f'<img class="{cls}" src="{name}" style="{style}" alt=""/>'
+                          f'<span class="math-text" style="{_TEXT_LAYER}">{_html.escape(math_text(mathml))}</span>')
     return MATH.sub(lambda m: images[m.group(0)], html)
 
 
