@@ -165,5 +165,6 @@ def test_equations_are_typst_math_in_the_pinned_math_face(tmp_path):
     # The shape, not one pandoc version's spelling (CI pins 3.5, as the worker):
     # inline math hugs its `$`, displayed math has spaces inside them.
     import re
-    assert re.search(r"grows as \$E[^$]*rho[^$]*\S\$, and", main)
+    assert re.search(r"grows as \$E[^$]*rho[^$]*\S\$(?:#box\(width: 0pt[^\n]*?\)\])?, and", main)
+    assert 'fill: white, "E=18' in main          # the equation's text, hidden after it
     assert re.search(r"\$ sum_[^$]+ \$", main)

@@ -199,7 +199,12 @@ def test_the_word_equations_run_the_real_stage_chain_on_both_engines(tmp_path):
         pytest.skip("the house face is not installed for the Typst half")
     styles = tmp_path / "styles.typ"
     styles.write_text(_emit_typst({**house_designspec(), "preferredEngine": "typst"}), encoding="utf-8")
-    assert paginate_typst(ctx, doc_path=doc_path, typ_path=str(styles)).metrics["page_count"] >= 1
+    typst = paginate_typst(ctx, doc_path=doc_path, typ_path=str(styles))
+    assert typst.metrics["page_count"] >= 1
+    if shutil.which("pdftotext"):
+        pdf = out(typst, "pdf")
+        text = subprocess.run(["pdftotext", "-enc", "UTF-8", pdf, "-"], capture_output=True, encoding="utf-8").stdout
+        assert "E=18ρgH2" in text or "=18ρgH2" in text     # the hidden run after an equation
 
 
 def test_paint_another_typst_writes_is_refused_not_passed_as_rgb():
@@ -276,3 +281,21 @@ def test_a_book_without_ole_equations_never_starts_libreoffice(tmp_path, monkeyp
     monkeypatch.setenv("PUBLISHER_SOFFICE_BIN", str(tmp_path / "no-such-soffice"))
     plain = Path(__file__).resolve().parents[2] / "corpus" / "word" / "word-equation.docx"
     assert _ole_equations(plain, tmp_path) is None
+
+
+def test_the_typst_path_numbers_an_equation_and_adds_its_text_layer(tmp_path):
+    if not TOOLS or not shutil.which("pdftotext"):
+        pytest.skip("pandoc, typst or pdftotext is not installed")
+    from publisher_prepress.fontvault import locate_font
+    from stages.typst_stages import _emit_typst, paginate_typst
+    from templates import house_designspec
+    if locate_font("GFS Didot", "regular") is None:
+        pytest.skip("the house face is not installed")
+    ctx = _ctx(tmp_path)
+    styles = tmp_path / "styles.typ"
+    styles.write_text(_emit_typst({**house_designspec(), "preferredEngine": "typst"}), encoding="utf-8")
+    result = paginate_typst(ctx, doc_path=_doc(tmp_path, _numbered_book()), typ_path=str(styles))
+    digest = next(a.hash for a in result.artifacts if a.kind == "pdf")
+    pdf = str(next(Path(ctx.cas_root).rglob(digest)))
+    text = subprocess.run(["pdftotext", "-enc", "UTF-8", pdf, "-"], capture_output=True, encoding="utf-8").stdout
+    assert "(1)" in text and "(2)" in text and "∑i=1nxi" in text

@@ -36,6 +36,7 @@ cut the trim box back in.
 from __future__ import annotations
 
 import functools
+import html as _html
 import json
 import os
 import re
@@ -56,6 +57,8 @@ from templates import complete_designspec, house_designspec
 # The fallbacks for the page-furniture blocks, shared with the CSS emitter so
 # both engines cannot drift apart on what a running head is. Moved to
 # stages/rendering.py in E1.3 along with emit_css itself.
+from publisher_structure.mathml import math_text
+from stages.math_render import MATH
 from stages.rendering import (BODY_ALIGNMENT, FIT_TRACKING, MATH_FONT, black_plate, book_identity, chapter_title_pt,
                               head_side, inside_margin_mm, running_heads_plan)
 
@@ -266,7 +269,7 @@ def _furniture_typst(block: dict, body_size: float) -> tuple[str, str]:
 
 @stage(
     name="design-compile-typst",
-    version=16,   # v16: the cache key includes the pandoc and typst versions (toolchain_versions). v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    version=17,   # v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: none to its output; paginate-typst's rendering changed in this module.
@@ -477,12 +480,20 @@ function Div(el)
     local n = number_of(el)
     local block = el.content[1]
     if block and (block.t == "Para" or block.t == "Plain") then
+      local parts = pandoc.Inlines({})
+      local has_math = false
       for _, inline in ipairs(block.content) do
-        if inline.t == "Math" then
-          local typ = pandoc.write(pandoc.Pandoc({pandoc.Plain({inline})}), "typst"):gsub("%s+$", "")
-          return pandoc.RawBlock("typst", "#block(width: 100%, breakable: false)[#place(right + horizon)[(" ..
-            n .. ")]" .. typ .. "]")
+        if inline.t == "Math" then has_math = true end
+        if inline.t == "RawInline" and inline.text:find("^#box%(width: 0pt") then
+          -- the hidden text takes no room: a box here would add a line below the equation
+          inline = pandoc.RawInline("typst", (inline.text:gsub("^#box%(width: 0pt, height: 0pt%)", "#place(left)")))
         end
+        if not span_of(inline, "eq-number") then parts:insert(inline) end
+      end
+      if has_math then
+        local typ = pandoc.write(pandoc.Pandoc({pandoc.Plain(parts)}), "typst"):gsub("%s+$", "")
+        return pandoc.RawBlock("typst", "#block(width: 100%, breakable: false)[#place(right + horizon)[(" ..
+          n .. ")]" .. typ .. "]")
       end
     end
     return el
@@ -520,6 +531,12 @@ function Inlines(inlines)
       end
     elseif span_of(el, "footnote") then
       out:insert(pandoc.Note({pandoc.Plain(el.content)}))
+    elseif span_of(el, "eq-text") then
+      -- The equation's own text, as a hidden run after it: Typst's math glyphs
+      -- carry no text of their own, so search and copy would find nothing.
+      out:extend(el.content)
+      local t = (el.attributes["t"] or el.attributes["data-t"] or ""):gsub('[\\\\"]', '\\\\%0')
+      out:insert(pandoc.RawInline("typst", '#box(width: 0pt, height: 0pt)[#text(size: 1pt, fill: white, "' .. t .. '")]'))
     elseif span_of(el, "endnote-call") then
       out:insert(pandoc.Superscript({pandoc.Str(number_of(el))}))
     else
@@ -529,6 +546,13 @@ function Inlines(inlines)
   return out
 end
 """
+
+
+def _with_text_layer(match: "re.Match") -> str:
+    """`<math>` wrapped for the Lua filter (`eq-text`): the same text the gate
+    verified, which the filter sets as a hidden run after the equation."""
+    return (f'<span class="eq-text" data-t="{_html.escape(math_text(match.group(0)))}">'
+            f'{match.group(0)}</span>')
 
 
 def _build_main_typ(doc: dict, styles: str, chapters: list[dict],
@@ -546,6 +570,7 @@ def _build_main_typ(doc: dict, styles: str, chapters: list[dict],
         html = _render_content(content, notes) + notes.endnotes()
         if not html.strip():
             return ""
+        html = MATH.sub(_with_text_layer, html)
         out = _run([pandoc, "--from=html", "--to=typst", "--wrap=preserve",
                     *filter_args],
                    timeout=PANDOC_TIMEOUT_S, stdin=html.encode("utf-8"),
@@ -689,7 +714,7 @@ def _pin_fonts(styles: str, dest: Path) -> list[str]:
 
 @stage(
     name="paginate-typst",
-    version=16,   # v16: the cache key includes the pandoc and typst versions (toolchain_versions). v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    version=17,   # v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: link hrefs are percent-encoded (rendering._safe_href).
