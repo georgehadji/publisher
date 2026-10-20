@@ -16,9 +16,10 @@ FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1
 # and this file must stay diffable against Dockerfile.worker at a glance.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 \
-    libffi-dev shared-mime-info fonts-liberation \
-    ghostscript \
-    libreoffice-writer \
+    libffi-dev shared-mime-info fonts-liberation fonts-gfs-didot \
+    fonts-ebgaramond fonts-linuxlibertine fonts-noto-core fonts-adobe-sourcesans3 \
+    ghostscript poppler-utils \
+    libreoffice-writer libreoffice-math \
     curl xz-utils ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -54,6 +55,15 @@ COPY corpus/ corpus/
 COPY worker.py worker_temporal.py ./
 
 ENV PYTHONPATH=/app/platform/stages/py:/app/platform/cas/py:/app/platform/cache/py:/app/platform/exec/py:/app/platform/sandbox/py:/app/platform/orchestration/py:/app/platform/reproducibility:/app/platform/supply-chain:/app/services/structure:/app/services/agents:/app/services/ingest:/app/services/cover:/app/services/epub:/app/services/idml:/app/services/onix:/app/services/prepress:/app/services/alttext
+
+# Face gate, as in Dockerfile.worker: a template face no package ships fails the
+# image build here instead of every build that picks it (paginate refuses, INFRA).
+RUN python -c "\
+import templates; from publisher_prepress.fontvault import locate_font; \
+faces = {(f['family'], f['style']) for t in templates.TEMPLATES.values() for f in t.get('fonts', [])} | \
+        {(t['typography'][k]['family'], 'regular') for t in templates.TEMPLATES.values() for k in ('bodyFont', 'headingFont') if k in t['typography']}; \
+missing = sorted(f for f in faces if locate_font(*f) is None); \
+assert not missing, f'template faces not in this image: {missing}'; print(len(faces), 'template faces located')"
 
 # Same RLIMIT_AS/thread-arena interaction Dockerfile.worker documents --
 # publisher_exec's memory_mw and deadline_mw run identically here via
