@@ -1119,7 +1119,14 @@ it never could have caught that; only a look at the page did.
    - No composition warnings: runts 264 → 0 and widows 27 → 0 (see **Runts**, **Widows**).
      Image resolution, the other warning in the 2026-09-26 verdict, was unmeasured then;
      it is measured since 2026-09-30 (§2.2).
-   - The proof takes about 2.5 s a page.
+   - The proof takes about 2.5 s a page on that book in the worker image. **Not reproduced
+     elsewhere (2026-10-20):** with Ghostscript 10.08 on a Windows desktop, a 700-page Greek
+     text PDF took about 6 s through `to_proof`'s settings, and a 60-image, 80 MB PDF about
+     5.4 s (about 0.09 s a page). `-dFastWebView`, `-dNOGC`, `-dNumRenderingThreads=4` and the
+     image downsample type (`/Average`, `/Subsample`) made no difference. The press
+     conversion was as slow as the proof on the same Docker VM, so the proof is not special.
+     The cause is the VM or that book's content (CID fonts, notes, the EMF figure); finding it
+     needs a profile of `finish-gs` on that book in the worker image.
    - The author must re-save one EMF figure as PNG.
 2. **§1.3 — done.** Ingest scores its structural decisions, the AST carries them, and the
    API reports them without defaulting. `classification/1` is consumed: `structure-propose`
