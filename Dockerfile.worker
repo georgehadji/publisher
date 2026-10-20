@@ -54,7 +54,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libffi-dev shared-mime-info fonts-liberation fonts-gfs-didot \
     fonts-ebgaramond fonts-linuxlibertine fonts-noto-core fonts-adobe-sourcesans3 \
     ghostscript poppler-utils \
-    libreoffice-writer \
+    libreoffice-writer libreoffice-math \
     curl xz-utils ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
