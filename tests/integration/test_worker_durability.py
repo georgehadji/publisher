@@ -160,3 +160,18 @@ def test_sigterm_stops_worker_cleanly(db, db_url):
         # the graceful SIGTERM path above is left exactly as it was.
         kill_tree(proc)
     assert code == 0, f"worker must exit 0 on SIGTERM, got {code}"
+
+
+def test_a_second_cache_put_replaces_the_entry(db, db_url):
+    """DH27, the worker's store: an entry whose blob is gone is repaired."""
+    from publisher_cache import PostgresCacheStore
+
+    store, key = PostgresCacheStore(db_url), f"test-{RUN_ID}-repair"
+    try:
+        store.put(key, "ingest", 1, {"source": "lost"})
+        store.put(key, "ingest", 1, {"source": "new"})
+        assert store.get(key)["output_refs"] == {"source": "new"}
+    finally:
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM cache_index WHERE cache_key = %s", (key,))
+        db.commit()
