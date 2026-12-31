@@ -526,10 +526,18 @@ class RlimitSubprocessSandbox:
 
         start = time.monotonic()
         try:
-            result = subprocess.run(
-                list(cmd), cwd=str(output_dir), capture_output=True,
-                timeout=budget.wall_clock_s, preexec_fn=_preexec,
-            )
+            with subprocess.Popen(
+                list(cmd), cwd=str(output_dir), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, preexec_fn=_preexec,
+            ) as proc:
+                try:
+                    out, err = proc.communicate(timeout=budget.wall_clock_s)
+                except BaseException:
+                    # The whole group (`setpgrp` above): soffice and the like
+                    # start children that outlive their parent.
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    raise
+            result = subprocess.CompletedProcess(list(cmd), proc.returncode, out, err)
         except subprocess.TimeoutExpired as e:
             return SandboxResult(
                 exit_code=-1, reason=ExitReason.TIMEOUT,
