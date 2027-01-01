@@ -20,13 +20,43 @@ def _reproducible_utc(explicit: str | None = None) -> datetime:
     epoch = os.environ.get("SOURCE_DATE_EPOCH")
     return datetime.fromtimestamp(int(epoch) if epoch else 0, tz=timezone.utc)
 
+# ONIX LanguageCode (List 74) is ISO 639-2/B; a book declares ISO 639-1 or 639-3.
+_ISO_639_1 = dict(pair.split(":") for pair in """
+aa:aar ab:abk ae:ave af:afr ak:aka am:amh an:arg ar:ara as:asm av:ava ay:aym az:aze
+ba:bak be:bel bg:bul bi:bis bm:bam bn:ben bo:bod br:bre bs:bos ca:cat ce:che ch:cha
+co:cos cr:cre cs:ces cu:chu cv:chv cy:cym da:dan de:deu dv:div dz:dzo ee:ewe el:ell
+en:eng eo:epo es:spa et:est eu:eus fa:fas ff:ful fi:fin fj:fij fo:fao fr:fra fy:fry
+ga:gle gd:gla gl:glg gn:grn gu:guj gv:glv ha:hau he:heb hi:hin ho:hmo hr:hrv ht:hat
+hu:hun hy:hye hz:her ia:ina id:ind ie:ile ig:ibo ii:iii ik:ipk io:ido is:isl it:ita
+iu:iku ja:jpn jv:jav ka:kat kg:kon ki:kik kj:kua kk:kaz kl:kal km:khm kn:kan ko:kor
+kr:kau ks:kas ku:kur kv:kom kw:cor ky:kir la:lat lb:ltz lg:lug li:lim ln:lin lo:lao
+lt:lit lu:lub lv:lav mg:mlg mh:mah mi:mri mk:mkd ml:mal mn:mon mr:mar ms:msa mt:mlt
+my:mya na:nau nb:nob nd:nde ne:nep ng:ndo nl:nld nn:nno no:nor nr:nbl nv:nav ny:nya
+oc:oci oj:oji om:orm or:ori os:oss pa:pan pi:pli pl:pol ps:pus pt:por qu:que rm:roh
+rn:run ro:ron ru:rus rw:kin sa:san sc:srd sd:snd se:sme sg:sag si:sin sk:slk sl:slv
+sm:smo sn:sna so:som sq:sqi sr:srp ss:ssw st:sot su:sun sv:swe sw:swa ta:tam te:tel
+tg:tgk th:tha ti:tir tk:tuk tl:tgl tn:tsn to:ton tr:tur ts:tso tt:tat tw:twi ty:tah
+ug:uig uk:ukr ur:urd uz:uzb ve:ven vi:vie vo:vol wa:wln wo:wol xh:xho yi:yid yo:yor
+za:zha zh:zho zu:zul
+""".split())
+# The twenty languages whose 639-2/B code is not the 639-3 one.
+_BIBLIOGRAPHIC = dict(pair.split(":") for pair in """
+bod:tib ces:cze cym:wel deu:ger ell:gre eus:baq fas:per fra:fre hye:arm isl:ice
+kat:geo mkd:mac mri:mao msa:may mya:bur nld:dut ron:rum slk:slo sqi:alb zho:chi
+""".split())
+
+
+def _onix_language(tag: str | None) -> str | None:
+    code = (tag or "").partition("-")[0]
+    code = code if len(code) == 3 else _ISO_639_1.get(code)
+    return _BIBLIOGRAPHIC.get(code, code)
 
 
 class ONIXWriter:
     """Generates ONIX 3.0 metadata from a Book AST."""
     
-    def __init__(self, ast: dict, sent_at: str | None = None):
-        self.ast = ast
+    def __init__(self, ast: dict, sent_at: str | None = None, page_count: int | None = None):
+        self.page_count = page_count   # as paginated; the record has none if that is not known
         self.metadata = ast.get("metadata", {})
         # See module note: reproducible, not wall-clock.
         self._sent_at = _reproducible_utc(sent_at)
@@ -74,16 +104,17 @@ class ONIXWriter:
             person.text = contributor.get("displayName", "")
         
         # Language
-        lang = self.metadata.get("language", "en")
-        lang_el = ET.SubElement(desc, "Language")
-        ET.SubElement(lang_el, "LanguageRole").text = "01"  # language of text
-        ET.SubElement(lang_el, "LanguageCode").text = lang[:2]
+        if lang := _onix_language(self.metadata.get("language")):
+            lang_el = ET.SubElement(desc, "Language")
+            ET.SubElement(lang_el, "LanguageRole").text = "01"  # language of text
+            ET.SubElement(lang_el, "LanguageCode").text = lang
         
         # Extent (page count)
-        extent = ET.SubElement(product, "Extent")
-        ET.SubElement(extent, "ExtentType").text = "00"  # main content
-        ET.SubElement(extent, "ExtentValue").text = str(self._page_count())
-        ET.SubElement(extent, "ExtentUnit").text = "03"  # pages
+        if self.page_count:
+            extent = ET.SubElement(product, "Extent")
+            ET.SubElement(extent, "ExtentType").text = "00"  # main content
+            ET.SubElement(extent, "ExtentValue").text = str(self.page_count)
+            ET.SubElement(extent, "ExtentUnit").text = "03"  # pages
         
         # Publisher
         pub = ET.SubElement(product, "PublishingDetail")
@@ -102,11 +133,6 @@ class ONIXWriter:
         
         return output_path
     
-    def _page_count(self) -> int:
-        body = self.ast.get("body", [])
-        total = sum(len(ch.get("content", [])) for ch in body)
-        return max(total // 20, 1)  # rough estimate
-
 
 def generate_onix(ast_path: str | Path, output_path: str | Path) -> Path:
     """Convenience: load AST JSON and generate ONIX."""

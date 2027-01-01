@@ -78,6 +78,15 @@ FALLBACK_PSTYLE = "ParagraphStyle/Paragraph"
 FALLBACK_CSTYLE = "$ID/NormalCharacterStyle"
 
 _APPLIED_P_RE = re.compile(r'AppliedParagraphStyle="([^"]*)"')
+# pandoc says "numbered, lettered, second level" in the style's NAME
+# ("NumList > NumList > lowerAlpha > Paragraph").
+_LIST_RANGE_RE = re.compile(
+    r'<ParagraphStyleRange ([^>]*)AppliedParagraphStyle="(ParagraphStyle/[^"]*(?:Num|Bul)List[^"]*)"([^>]*)>')
+_NUMBERING_FORMATS = {
+    "lowerAlpha": "a, b, c, d...", "upperAlpha": "A, B, C, D...",
+    "lowerRoman": "i, ii, iii, iv...", "upperRoman": "I, II, III, IV...",
+}
+_LIST_INDENT_PT = 18
 _APPLIED_C_RE = re.compile(r'AppliedCharacterStyle="([^"]*)"')
 # pandoc emits an anchor per heading. A destination with no Hyperlink object in
 # designmap is a reference into nothing; strip rather than dangle.
@@ -94,6 +103,33 @@ def normalize_story_xml(icml: str) -> str:
     define at one it does.
     """
     icml = _HYPERLINK_DEST_RE.sub("", icml)
+
+    def list_range(m: re.Match) -> str:
+        """The body style, with InDesign's own numbering or bullet on top. The
+        attributes are the ones pandoc gives these styles in a standalone file."""
+        before, name, after = m.groups()
+        parts = name.removeprefix("ParagraphStyle/").split(" &gt; ")
+        levels = [part for part in parts if part in ("NumList", "BulList")]
+        depth = len(levels)
+        attrs = f'LeftIndent="{depth * _LIST_INDENT_PT}" '
+        properties = ""
+        if "subParagraph" in parts:      # an item's later paragraph carries no marker
+            attrs += 'FirstLineIndent="0" '
+        else:
+            attrs += f'FirstLineIndent="-{_LIST_INDENT_PT}" '
+            if levels[-1] == "NumList":
+                attrs += ('BulletsAndNumberingListType="NumberedList" NumberingExpression="^#.^t" '
+                          f'NumberingLevel="{depth}" ')
+                fmt = next((_NUMBERING_FORMATS[p] for p in parts if p in _NUMBERING_FORMATS), None)
+                if fmt:
+                    properties = (f'<Properties><NumberingFormat type="string">{fmt}'
+                                  '</NumberingFormat></Properties>')
+            else:
+                attrs += 'BulletsAndNumberingListType="BulletList" '
+        return (f'<ParagraphStyleRange {before}{attrs}AppliedParagraphStyle="{FALLBACK_PSTYLE}"'
+                f'{after}>{properties}')
+
+    icml = _LIST_RANGE_RE.sub(list_range, icml)
 
     def fix_p(m: re.Match) -> str:
         name = m.group(1)

@@ -8,12 +8,16 @@ by hand, and a fake connection records what is stored.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from temporalio.exceptions import ApplicationError
 
 import stages  # noqa: F401 -- registers the stages
 import worker_temporal
-from publisher_orchestration.temporal_runtime import STAGE_ERROR
+from publisher_orchestration.temporal_runtime import (
+    ORCHESTRATOR_TASK_QUEUE, STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityInput,
+    StageActivityOutput)
 from publisher_stages import Diagnostic, get_registry
 from tests.test_worker_stage_diagnostics import _Conn
 
@@ -105,3 +109,54 @@ def test_a_progress_poll_records_what_the_workflow_reports_and_survives_a_failed
     asyncio.run(worker_temporal._record_progress(conn, "b1", "t1", registry, ["extract"],
                                                  _Handle(error=RuntimeError("busy")), recorded))
     assert recorded == {"extract"}
+
+
+@pytest.mark.requires_temporal
+def test_a_reclaimed_build_attaches_to_its_running_workflow(monkeypatch):
+    """DH17: after a restart the build's workflow may still be running;
+    starting it again was an error that failed a healthy build."""
+    from types import SimpleNamespace
+
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+
+    order, registry = ["extract", "package"], get_registry()
+    queues = {name: registry.get(name).queue for name in order}
+    monkeypatch.setattr(worker_temporal, "build_registry", lambda config: registry)
+    monkeypatch.setattr(worker_temporal, "plan", lambda registry, inputs: SimpleNamespace(order=order))
+    monkeypatch.setattr(worker_temporal.worker, "_initial_inputs_for", lambda conn, build, registry: {})
+    monkeypatch.setattr(worker_temporal.worker, "_dsn", lambda: "postgresql://unused/unused")
+
+    async def scenario():
+        ran, started, release = [], asyncio.Event(), asyncio.Event()
+
+        @activity.defn(name="run_stage_activity")
+        async def stage(payload: StageActivityInput) -> StageActivityOutput:
+            ran.append(payload.stage_name)
+            started.set()
+            await release.wait()
+            return StageActivityOutput(new_artifact_paths={}, cache_hit=False, metrics={}, artifacts=[])
+
+        conn = _Conn()
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async with Worker(env.client, task_queue=ORCHESTRATOR_TASK_QUEUE, workflows=[BuildWorkflow]), \
+                    Worker(env.client, task_queue=queues["extract"], activities=[stage]), \
+                    Worker(env.client, task_queue=queues["package"], activities=[stage]):
+                await env.client.start_workflow(
+                    BuildWorkflow.run,
+                    BuildWorkflowInput(build_id="attach", order=order, initial_inputs={}, cas_root="/data/cas",
+                                       database_url="postgresql://unused/unused", queue_by_stage=queues,
+                                       timeout_by_stage={name: 60 for name in order}),
+                    id="build-attach", task_queue=ORCHESTRATOR_TASK_QUEUE)
+                await asyncio.wait_for(started.wait(), 30)
+                reclaimed = asyncio.create_task(worker_temporal._run_build_via_temporal(
+                    conn, {"id": "attach", "tenant_id": "t1"}, env.client))
+                await asyncio.sleep(0.5)
+                release.set()
+                await asyncio.wait_for(reclaimed, 30)
+        return ran, conn
+
+    ran, conn = asyncio.run(scenario())
+    assert ran == order, "each stage ran once"
+    assert any("status = 'completed'" in sql for sql, _ in conn.statements)

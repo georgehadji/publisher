@@ -650,3 +650,116 @@ def test_front_and_back_matter_sections_are_addressable(tmp_path):
     after = docx_to_ast(_write(tmp_path / "edited", edited))
     assert [s["sourceRef"] for s in after["frontMatter"] + after["backMatter"]] == \
         [s["sourceRef"] for s in sections]
+
+
+def test_a_line_break_in_a_heading_is_a_space(tmp_path):
+    """Shift+Enter in a title glued its words: "CHAPTER ONETHE SEA"."""
+    import docx
+
+    document = docx.Document()
+    document.add_heading("CHAPTER ONE", 1).add_run().add_break()
+    document.paragraphs[0].add_run("THE SEA")
+    document.add_paragraph("The morning was cold and the harbour lay still. " * 10)
+    path = tmp_path / "book.docx"
+    document.save(path)
+    assert [c["attrs"]["title"] for c in docx_to_ast(path)["body"]] == ["CHAPTER ONE THE SEA"]
+
+
+def test_every_picture_of_a_run_is_read_once(tmp_path):
+    import io
+
+    import docx
+    from PIL import Image
+
+    def png(shade):
+        out = io.BytesIO()
+        Image.new("RGB", (8, 8), (shade, 0, 0)).save(out, "PNG")
+        out.seek(0)
+        return out
+
+    document = docx.Document()
+    document.add_heading("ONE", 1)
+    document.add_paragraph("The morning was cold and the harbour lay still. " * 10)
+    run = document.add_paragraph().add_run()
+    run.add_picture(png(10))
+    run.add_picture(png(200))
+    path = tmp_path / "book.docx"
+    document.save(path)
+    seen = []
+    ast = docx_to_ast(path, store_media=lambda data, *_: seen.append(data) or f"{len(seen):064x}")
+    figures = [n for n in ast["body"][0]["content"] if n["type"] == "figure"]
+    assert len(figures) == 2 and len(set(seen)) == 2
+
+
+# ── H10: which headings open a chapter (DH32), and where the body starts (DH36) ──
+
+
+def _shape(tmp_path, *paragraphs) -> list:
+    """(title, [(level, heading)]) for every chapter; a bare `n` styles `Heading n`."""
+    ast = docx_to_ast(_write(tmp_path, [
+        (text, f"Heading {style}" if isinstance(style, int) else style) for text, style in paragraphs]))
+    return [(c["attrs"]["title"], [(n["attrs"]["level"], _text_of(n)) for n in c["content"] if n["type"] == "heading"])
+            for c in ast["body"]]
+
+
+def _text_of(node: dict) -> str:
+    return "".join(t["text"] for t in node["content"])
+
+
+P = (PROSE, None)
+
+
+@pytest.mark.parametrize("paragraphs, expected", [
+    pytest.param([("One", 1), P, ("Origins", 2), P, ("Detail", 3), P, ("Two", 1), ("Aims", 2), P],
+                 [("One", [(2, "Origins"), (3, "Detail")]), ("Two", [(2, "Aims")])], id="sections"),
+    pytest.param([("The Long Road", 1), ("One", 2), P, ("Detail", 3), P, ("Two", 2), P],
+                 [("One", [(2, "Detail")]), ("Two", [])], id="a level used once is the book's title"),
+    pytest.param([("The Long", 1), ("Road", 1), ("One", 2), P, ("Two", 2), P],
+                 [("One", []), ("Two", [])], id="a title over two lines is one use"),
+    pytest.param([("The Long Road", 1), ("Contents", 1), ("One", 2), P, ("Two", 2), P, ("Index", 1)],
+                 [("One", []), ("Two", [])], id="contents and back matter are not counted"),
+    pytest.param([("An Essay", 1), P, ("First", 2), P],
+                 [("An Essay", [(2, "First")])], id="no level used twice: the shallowest"),
+    pytest.param([("Part One", 1), ("The Farm", 2), P, ("The Mill", 2), P, ("Part Two", 1), ("The Port", 2), P],
+                 [("Part One The Farm", []), ("The Mill", []), ("Part Two The Port", [])], id="parts"),
+    pytest.param([("ΜΕΡΟΣ Α΄", 1), ("Το σπίτι", 2), P, ("ΔΕΥΤΕΡΟ ΜΕΡΟΣ", 1), ("Ο δρόμος", 2), P],
+                 [("ΜΕΡΟΣ Α΄ Το σπίτι", []), ("ΔΕΥΤΕΡΟ ΜΕΡΟΣ Ο δρόμος", [])], id="Greek parts"),
+    pytest.param([("One", 1), P, ("Bibliography", 2), ("Smith, J.", None), ("Two", 1), P],
+                 [("One", [(2, "Bibliography")]), ("Two", [])], id="a chapter's own bibliography"),
+    pytest.param([("ONE", None), P, ("A section", 2), P, ("TWO", None), P, ("Another", 2), P],
+                 [("ONE", []), ("A section", []), ("TWO", []), ("Another", [])], id="one styled level, as before"),
+])
+def test_the_chapters_own_heading_level_opens_chapters(tmp_path, paragraphs, expected):
+    assert _shape(tmp_path, *paragraphs) == expected
+
+
+def test_citations_styled_as_headings_neither_set_the_chapter_level_nor_become_headings(tmp_path):
+    ast = docx_to_ast(_write(tmp_path, [
+        ("One", "Heading 2"), P, ("Two", "Heading 2"), P, ("Bibliography", "Heading 2"),
+        ("Adams, A.", "Heading 1"), ("Brown, B.", "Heading 3"), ("Clark, C.", "Heading 1"), ("Dunn, D.", None)]))
+    assert [c["attrs"]["title"] for c in ast["body"]] == ["One", "Two"]
+    (bibliography,) = ast["backMatter"]
+    assert [(n["type"], _text_of(n)) for n in bibliography["content"]] == [
+        ("paragraph", t) for t in ("Bibliography", "Adams, A.", "Brown, B.", "Clark, C.", "Dunn, D.")]
+
+
+DIALOGUE = [(f"“Is it far, then?” she asked him, for the {i}th time.", None) for i in range(40)]
+
+
+def test_a_first_chapter_of_short_paragraphs_is_body(tmp_path):
+    """DH36: it was front matter, and chapter two became chapter 1."""
+    titles = _shape(tmp_path, ("THE LONG ROAD", None), ("by A. Author", None),
+                    ("ONE", 1), *DIALOGUE, ("TWO", 1), P)
+    assert [t for t, _ in titles] == ["ONE", "TWO"]
+
+
+@pytest.mark.parametrize("front", [
+    [("CONTENTS", None)] + [(f"A chapter with quite a long name {i}", None) for i in range(60)],
+    [("CONTENTS", None)] + [(f"What happens in chapter number {i}?", None) for i in range(60)],
+    [("THE LONG ROAD", None)] + [(t, None) for t in (
+        "Copyright © 2026 A. Author.", "All rights reserved.", "First edition.",
+        "This is a work of fiction. Names, characters and places are imagined by the author.",
+        "No part of this book may be copied without written permission from the publisher.")],
+], ids=["contents page", "contents page of questions", "copyright page"])
+def test_a_page_of_short_lines_before_the_body_stays_front_matter(tmp_path, front):
+    assert [t for t, _ in _shape(tmp_path, *front, ("ONE", 1), P, ("TWO", 1), P)] == ["ONE", "TWO"]

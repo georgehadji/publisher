@@ -357,9 +357,13 @@ export type List_Type = z.infer<typeof List_TypeSchema>;
 export const List_Attrs_ListTypeSchema: z.ZodTypeAny = z.enum(["ordered", "unordered"]);
 export type List_Attrs_ListType = z.infer<typeof List_Attrs_ListTypeSchema>;
 
+export const List_Attrs_NumberFormatSchema: z.ZodTypeAny = z.enum(["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"]);
+export type List_Attrs_NumberFormat = z.infer<typeof List_Attrs_NumberFormatSchema>;
+
 export const List_AttrsSchema: z.ZodTypeAny = z.object({
   "listType": z.lazy(() => List_Attrs_ListTypeSchema),
-  "start": z.number().int().min(1).optional(),
+  "start": z.number().int().min(0).optional(),
+  "numberFormat": z.lazy(() => List_Attrs_NumberFormatSchema).optional(),
   "tight": z.boolean().optional(),
 });
 export type List_Attrs = z.infer<typeof List_AttrsSchema>;
@@ -1322,7 +1326,6 @@ export type BuildManifest_PreflightStatus = z.infer<typeof BuildManifest_Preflig
 
 export const BuildManifestSchema = z.object({
   "schema": z.lazy(() => BuildManifest_SchemaSchema),
-  "buildId": z.string().regex(new RegExp("^bld-[a-zA-Z0-9_-]+$")),
   "tenantId": z.string().max(64).optional(),
   "titleId": z.string().max(64).optional(),
   "documentId": z.string().max(64).optional(),

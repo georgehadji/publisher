@@ -140,7 +140,6 @@ class TestReproducibility:
             build_dir = Path(tmp) / "output"
             build_dir.mkdir()
             manifest = {
-                "buildId": "test-001",
                 "toolchain": {
                     "engines": {"gs": "10.04"},
                     "images": {"ingest": "sha256:abc123"},
@@ -159,7 +158,7 @@ class TestReproducibility:
             build_dir = Path(tmp) / "output"
             build_dir.mkdir()
             (build_dir / "build-manifest.json").write_text(json.dumps({
-                "buildId": "test", "toolchain": {"engines": {}},
+                "toolchain": {"engines": {}},
                 "stages": [], "reproductionKey": "x" * 64,
             }))
             checker = ReproducibilityChecker(tmp, build_dir)

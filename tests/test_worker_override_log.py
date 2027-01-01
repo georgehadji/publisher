@@ -42,7 +42,8 @@ class _Cursor:
 
     def fetchone(self):
         assert "FROM manuscripts" in self._sql
-        return {"source_sha256": hashlib.sha256(SOURCE).hexdigest()}
+        return {"source_sha256": hashlib.sha256(SOURCE).hexdigest(), "title": "The Quiet Harbour",
+                "author": "A. Author", "language": "fr-FR"}
 
     def fetchall(self):
         assert "FROM override_ops" in self._sql and "ORDER BY seq" in self._sql
@@ -94,3 +95,12 @@ def test_the_same_log_is_the_same_blob(cas):
     differently ordered. The bytes -- and so resolve's cache key -- must not."""
     reordered = dict(reversed(list(OP.items())))
     assert _inputs([OP])["resolve"] == _inputs([reordered])["resolve"]
+
+
+def test_the_book_is_named_by_its_title_not_its_cas_hash(cas):
+    assert _inputs([])["ingest"]["title"] == "The Quiet Harbour"
+
+
+def test_idml_gets_the_build_s_profile(cas):
+    """Without it the stage falls back to Generic 6x9, whatever the book is."""
+    assert _inputs([])["idml"] == {"profile_name": "Generic 6x9"}

@@ -22,6 +22,7 @@ what the integrity gate actually verified (E1.3).
 
 from __future__ import annotations
 import json
+import logging
 import re
 from pathlib import Path
 
@@ -487,6 +488,19 @@ def _draw_equations(html_body: str, work: Path) -> str:
     return drawn
 
 
+class _DroppedPageRules(logging.Handler):
+    """weasyprint ignores a whole `@page` rule it cannot read, with only a log
+    line: `:recto` cost every book its mirrored margins and running heads."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage().startswith("Unsupported @page selector"):
+            self.messages.append(record.getMessage())
+
+
 def _font_files_salt(inputs: dict) -> str:
     """Cache-key salt (W7): the bytes of every font file this render would
     embed. The CSS only names families; which files those resolve to is the
@@ -500,7 +514,7 @@ def _font_files_salt(inputs: dict) -> str:
 
 @stage(
     name="paginate",
-    version=27,  # v27: each drawn equation is followed by its text as a hidden run, the PDF text layer (stages/math_render.py). v26: numbered equations carry their number (rendering.py). v25: the cache key includes the pandoc and typst versions (typst_stages.toolchain_versions). v24: equations drawn by Typst as K-only SVG (stages/math_render.py). v23: the HTML carries MathML. v22: the drop cap is a floated span, not ::first-letter, which crashed weasyprint 70 when a chapter-opening paragraph was pushed to the next page (rendering.DROP_CAP). v21: a paragraph's `fit` sets its tracking (rendering.FIT_TRACKING, K2). v20: the pagemap names each paragraph (paraRanges[].ref) and the paragraphs behind a widow or runt (widowRefs, runtRefs) -- K1. v19: the cache key includes the font files' bytes (cache_salt). v18: fallback CSS from house_designspec (see design-compile v11); <html> takes the book's lang; paraRanges cap read from the pagemap schema. v17: fallback CSS: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v16: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
+    version=29,  # v29: a list keeps its start number and its letters or Roman numerals. v28: a page rule weasyprint drops fails the build; fallback CSS as design-compile v18; struck and underlined text kept. v27: each drawn equation is followed by its text as a hidden run, the PDF text layer (stages/math_render.py). v26: numbered equations carry their number (rendering.py). v25: the cache key includes the pandoc and typst versions (typst_stages.toolchain_versions). v24: equations drawn by Typst as K-only SVG (stages/math_render.py). v23: the HTML carries MathML. v22: the drop cap is a floated span, not ::first-letter, which crashed weasyprint 70 when a chapter-opening paragraph was pushed to the next page (rendering.DROP_CAP). v21: a paragraph's `fit` sets its tracking (rendering.FIT_TRACKING, K2). v20: the pagemap names each paragraph (paraRanges[].ref) and the paragraphs behind a widow or runt (widowRefs, runtRefs) -- K1. v19: the cache key includes the font files' bytes (cache_salt). v18: fallback CSS from house_designspec (see design-compile v11); <html> takes the book's lang; paraRanges cap read from the pagemap schema. v17: fallback CSS: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v16: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
                  # v15: keep span: a paragraph's last two words (and its note calls) never split in print; a runt is a one-word last line under RUNT_MAX_FILL of the measure.
                  # v14: weasyprint 70 (URLFetcher subclass; footnote-policy keeps notes on their call page; 2400 s deadline).
                  # v9: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).
@@ -603,6 +617,8 @@ def paginate(ctx: StageCtx, doc_path: str | None = None, css_path: str | None = 
                         "PUBLISHER_FONT_DIRS at a folder that holds them.",
             )
         full_html = PAGE_TEMPLATE.format(css=faces + "\n" + css, html=html_body)
+        dropped = _DroppedPageRules()
+        logging.getLogger("weasyprint").addHandler(dropped)
         try:
             import weasyprint
             # `.render()` before `.write_pdf()` so the laid-out document itself is
@@ -632,6 +648,11 @@ def paginate(ctx: StageCtx, doc_path: str | None = None, css_path: str | None = 
                   f"({len(pdf_bytes)} bytes, {len(rendered_pages)} pages)")
         except Exception as e:
             print(f"  [paginate] weasyprint failed: {e}")
+        finally:
+            logging.getLogger("weasyprint").removeHandler(dropped)
+        if dropped.messages:
+            raise StageError(kind=ErrorKind.ENGINE_BUG,
+                             message=f"weasyprint dropped page rules: {dropped.messages}")
 
     if pdf_bytes is None:
         # No real renderer produced a PDF. A stub HTML report may stand in for one
