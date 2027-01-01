@@ -414,7 +414,8 @@ attribute, which the format does not have, so every style now states it as a pro
 with a message. The alternative text is not carried.
 
 **This cannot be accepted from tests alone.** Open the result in InDesign, or at least with
-`scribus_opens` under the `external` marker, before calling it done.
+`scribus_opens` under the `external` marker, before calling it done. *Done on 2027-01-02:* a sample
+with three captioned pictures was opened in InDesign and everything was in order. It had no lists.
 
 ---
 
