@@ -40,6 +40,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from lxml import etree
 
+from .language import book_language, word_language
 from .docx_rich import (
     EQUATION,
     W,
@@ -678,12 +679,16 @@ def docx_to_ast(
     path: str | Path,
     *,
     title: str | None = None,
-    language: str = "el-GR",
+    author: str | None = None,
+    language: str | None = None,
     manuscript_id: str | None = None,
     store_media: MediaSink | None = None,
     ole_mathml: Sequence[str] | None = None,
 ) -> dict:
     """Convert a DOCX manuscript into an `ast/1` document.
+
+    `language` is the declared one; without it the manuscript decides
+    (`language.book_language`), and the AST has none if that is not known.
 
     `ole_mathml`: see `read_blocks`.
 
@@ -816,7 +821,6 @@ def docx_to_ast(
         "schema": "ast/1",
         "metadata": {
             "title": title or source.stem,
-            "language": language,
         },
         "frontMatter": front_matter,
         "body": body,
@@ -829,12 +833,17 @@ def docx_to_ast(
         },
     }
 
+    if author:
+        ast["metadata"]["contributors"] = [{"role": "author", "displayName": author}]
+
     for root in (front_matter, body, back_matter):
         _attach_captions(root)
     _assign_source_refs(ast)
     _assert_no_text_lost(sources, ast)
 
     all_text = " ".join(b.text for b in blocks)
+    if found := book_language(language, all_text, word_language(source)):
+        ast["metadata"]["language"] = found
     ast["integrityHash"] = "sha256:" + hashlib.sha256(
         all_text.encode("utf-8")
     ).hexdigest()

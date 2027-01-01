@@ -253,7 +253,7 @@ def epub(ctx: StageCtx, doc_path: str | None = None,
     name="onix",
     # v4, v3, v2: no change to its output; its module changed (the epub stage), and
     # the version lint bumps every stage in a touched module.
-    version=8,  # v8: no change to its output; its module changed. v7: no change to its output; its module changed (numbered equations).
+    version=8,  # v8: a three-letter language code, and none when the book has none. v7: no change to its output; its module changed (numbered equations).
     inputs={"doc_path": "doc-effective/1"},
     outputs={"onix": "onix/1"},
     terminal=True,

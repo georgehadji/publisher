@@ -221,14 +221,15 @@ def test_a_connection_lost_while_claiming_does_not_end_the_worker(db, worker_mod
     assert len(claims) == 2, "it reconnected and polled again"
 
 
-def test_the_worker_s_own_role_can_read_the_title(db, db_url, worker_module, make_docx, register_tenant):
+def test_the_worker_s_own_role_can_read_the_title_author_and_language(db, db_url, worker_module, make_docx, register_tenant):
     """DH3, migration 008. The other tests connect as the owner, who may read
     everything; without the grant every production build would fail."""
     tenant = "test-tenant-u1-title"
     ms_id = register_tenant(tenant)
     set_manuscript_source(db, ms_id, make_docx("Chapter 1", "Text."))
     with db.cursor() as cur:
-        cur.execute("SELECT t.title FROM titles t JOIN manuscripts m ON m.title_id = t.id WHERE m.id = %s", (ms_id,))
+        cur.execute("UPDATE titles t SET author = 'A. Author', language = 'fr-FR' FROM manuscripts m "
+                    "WHERE m.title_id = t.id AND m.id = %s RETURNING t.title", (ms_id,))
         title = cur.fetchone()[0]
     db.commit()
     conn = psycopg2.connect(db_url.replace("publisher:publisher@", "publisher_worker:x@"))
@@ -237,6 +238,7 @@ def test_the_worker_s_own_role_can_read_the_title(db, db_url, worker_module, mak
             cur.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
         registry = worker_module.build_registry(worker_module._registry_config_from_env())
         build = {"id": "b", "document_id": ms_id, "tenant_id": tenant, "profile_ids": ["Generic 6x9"]}
-        assert worker_module._initial_inputs_for(conn, build, registry)["ingest"]["title"] == title
+        ingest = worker_module._initial_inputs_for(conn, build, registry)["ingest"]
+        assert (ingest["title"], ingest["author"], ingest["language"]) == (title, "A. Author", "fr-FR")
     finally:
         conn.close()
