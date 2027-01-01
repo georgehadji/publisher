@@ -1322,7 +1322,6 @@ export type BuildManifest_PreflightStatus = z.infer<typeof BuildManifest_Preflig
 
 export const BuildManifestSchema = z.object({
   "schema": z.lazy(() => BuildManifest_SchemaSchema),
-  "buildId": z.string().regex(new RegExp("^bld-[a-zA-Z0-9_-]+$")),
   "tenantId": z.string().max(64).optional(),
   "titleId": z.string().max(64).optional(),
   "documentId": z.string().max(64).optional(),

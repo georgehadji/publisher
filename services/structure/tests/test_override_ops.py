@@ -223,6 +223,42 @@ def test_delete_removes_the_node_from_the_book():
     assert _outline(out)[0][2] == ["a", "h1:Section", "h2:Sub", "c"]
 
 
+def _noted(*blocks: dict) -> dict:
+    return {**AST, "body": [_chapter(1, "One", "c1", *blocks)]}
+
+
+def _n(kind: str, text: str) -> dict:
+    return {"type": kind, "attrs": {"number": 1}, "content": [{"type": "text", "text": text}]}
+
+
+def _types(ast: dict) -> list:
+    return [b["content"][0]["text"] if b.get("content") else b["type"] for b in ast["body"][0]["content"]]
+
+
+NOTED = _noted(_p("a", "p1"), _n("footnote", "on a"), _p("b", "p2"), _n("footnote", "on b"),
+               _n("endnote", "also on b"), _p("c", "p3"), _n("footnote", "on c"))
+
+
+def test_deleting_a_paragraph_takes_its_own_notes_and_no_others():
+    """DH37: the note stayed and became a note of the paragraph before."""
+    assert _types(apply_overrides(NOTED, [_op("delete", "p2")])) == ["a", "on a", "c", "on c"]
+
+
+def test_a_paragraph_and_its_note_are_still_the_only_node_in_a_chapter():
+    skipped: list = []
+    ast = _noted(_p("a", "p1"), _n("footnote", "on a"))
+    assert apply_overrides(ast, [_op("delete", "p1")], skipped) is ast
+    assert "the only node in its chapter" in skipped[0][1]
+
+
+def test_a_break_is_inserted_after_the_paragraph_s_notes():
+    """Between the two, it took the note off its paragraph."""
+    out = apply_overrides(NOTED, [_op("insert", "p2", value="sceneBreak")])
+    assert _types(out) == ["a", "on a", "b", "on b", "also on b", "sceneBreak", "c", "on c"]
+    break_id = out["body"][0]["content"][5]["sourceRef"]["docxId"]
+    assert _types(apply_overrides(out, [_op("delete", break_id)])) == _types(NOTED)
+
+
 def test_deleting_a_chapter_renumbers_the_ones_after_it():
     assert [n for n, *_ in _outline(_apply(_op("delete", "c2")))] == [1, 2]
 

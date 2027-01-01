@@ -215,7 +215,7 @@ def _check_zip_limits(source: Path) -> None:
     # v11: a heading or paragraph ingest doubts carries `confidence` -- a
     # bold sub-heading's, a title back matter folded in, a title-like
     # paragraph nobody styled (B6).
-    version=16,  # v16: a line break in a heading or caption is a space; every picture of a group is read, once; the book's author and language are inputs, and an undeclared language comes from the manuscript, no longer always Greek. v15: the book's title is an input, no longer the CAS file name (a hash). v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
+    version=17,  # v17: a table row or cell inside a content control is read. v16: a line break in a heading or caption is a space; every picture of a group is read, once; the book's author and language are inputs, and an undeclared language comes from the manuscript, no longer always Greek. v15: the book's title is an input, no longer the CAS file name (a hash). v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
     inputs={"docx_path": "raw-docx/1", "title": "book-title/1",
             "author": "book-author/1", "language": "book-language/1"},
     outputs={"source": "raw-source/1"},

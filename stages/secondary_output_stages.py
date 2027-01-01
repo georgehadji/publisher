@@ -162,7 +162,7 @@ def _epub_font_salt(inputs: dict) -> str:
     # v2: rendered by stages/rendering.py (what the print gate verifies) instead
     # of the writer's own lossy walk, with figures, linked footnotes, all
     # front/back matter, and a text-integrity check on the stored package.
-    version=8,  # v8: struck and underlined text kept; the cache key includes the house design's content. v7: numbered equations carry their number (rendering.py, epub CSS).
+    version=9,  # v9: no change to its output; its module changed (the onix stage). v8: struck and underlined text kept; the cache key includes the house design's content. v7: numbered equations carry their number (rendering.py, epub CSS).
     inputs={"doc_path": "doc-effective/1", "designspec_path": "designspec/1"},
     outputs={"epub": "epub/1"},
     # `doc_path` is NOT root: it comes from `resolve`, so an EPUB can only be
@@ -253,8 +253,8 @@ def epub(ctx: StageCtx, doc_path: str | None = None,
     name="onix",
     # v4, v3, v2: no change to its output; its module changed (the epub stage), and
     # the version lint bumps every stage in a touched module.
-    version=8,  # v8: a three-letter language code, and none when the book has none. v7: no change to its output; its module changed (numbered equations).
-    inputs={"doc_path": "doc-effective/1"},
+    version=9,  # v9: the page count is the measured one, no longer a guess. v8: a three-letter language code, and none when the book has none. v7: no change to its output; its module changed (numbered equations).
+    inputs={"doc_path": "doc-effective/1", "pagemap_path": "pagemap/1"},
     outputs={"onix": "onix/1"},
     terminal=True,
     toolchain=[],
@@ -263,11 +263,12 @@ def epub(ctx: StageCtx, doc_path: str | None = None,
     queue="q.default",
     description="Emit ONIX 3.0 metadata XML from the resolved document",
 )
-def onix(ctx: StageCtx, doc_path: str | None = None) -> StageResult:
+def onix(ctx: StageCtx, doc_path: str | None = None, pagemap_path: str | None = None) -> StageResult:
     doc = _load_doc(doc_path)
+    pages = json.loads(Path(pagemap_path).read_bytes())["pages"] if pagemap_path else []
     work = Path(ctx.work_dir) / "onix"
     work.mkdir(parents=True, exist_ok=True)
-    out_path = ONIXWriter(doc).write(work / "book")
+    out_path = ONIXWriter(doc, page_count=len(pages)).write(work / "book")
     data = out_path.read_bytes()
 
     cas = ContentAddressedStore(CasConfig(local_cache_root=Path(ctx.cas_root)))

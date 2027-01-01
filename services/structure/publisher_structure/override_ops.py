@@ -627,9 +627,21 @@ def _edit_holding_list(ast: dict, source_ref: str, edit) -> Optional[dict]:
     return walk(ast)
 
 
+def _end_with_notes(items: list, index: int) -> int:
+    """Where the block at `index` ends: after the notes that follow it, which
+    are its own (rendering._render_content)."""
+    end = index + 1
+    if items[index].get("type") not in (*_NOTES, *_INSERTABLE):
+        while end < len(items) and items[end].get("type") in _NOTES:
+            end += 1
+    return end
+
+
 def _op_delete(ast: dict, op: OverrideOp) -> dict:
     """Removes the node. It used to be marked `_deleted` -- which no renderer
-    reads, so a "deleted" paragraph still printed."""
+    reads, so a "deleted" paragraph still printed.
+
+    A block's notes go with it; left behind, they became notes of the block before."""
     node = _find_by_source_ref(ast, op.sourceRef)
     if node is None:
         return ast
@@ -638,9 +650,10 @@ def _op_delete(ast: dict, op: OverrideOp) -> dict:
         ast = _shift_chapter_numbers(ast, (node.get("attrs") or {}).get("id"), -1)
 
     def edit(holder: str, items: list, index: int) -> list:
-        if len(items) == 1 and holder not in _MAY_BE_EMPTY:
+        end = _end_with_notes(items, index)
+        if end - index == len(items) and holder not in _MAY_BE_EMPTY:
             raise InapplicableOverride(f"it is the only node in its {holder}, which cannot be empty")
-        return items[:index] + items[index + 1:]
+        return items[:index] + items[end:]
 
     return _edit_holding_list(ast, op.sourceRef, edit) or ast
 
@@ -648,6 +661,7 @@ def _op_delete(ast: dict, op: OverrideOp) -> dict:
 # What `insert` may add: structure with no text. Inserted words would reach the
 # book without ever passing the integrity gate, which runs before `resolve`.
 _INSERTABLE = ("sceneBreak", "pageBreak")
+_NOTES = ("footnote", "endnote")
 
 
 @functools.lru_cache(maxsize=1)
@@ -664,7 +678,7 @@ def _block_holders() -> frozenset:
 
 
 def _op_insert(ast: dict, op: OverrideOp) -> dict:
-    """Inserts a scene or page break after the target block. The break gets an
+    """Inserts a scene or page break after the target block and its notes. The break gets an
     id derived from the op, so a later `delete` can take it out again."""
     if op.value not in _INSERTABLE:
         raise InapplicableOverride(
@@ -675,7 +689,8 @@ def _op_insert(ast: dict, op: OverrideOp) -> dict:
     def edit(holder: str, items: list, index: int) -> list:
         if holder not in _block_holders():
             raise InapplicableOverride(f"a {op.value} cannot go inside a {holder}")
-        return items[:index + 1] + [new] + items[index + 1:]
+        end = _end_with_notes(items, index)
+        return items[:end] + [new] + items[end:]
 
     return _edit_holding_list(ast, op.sourceRef, edit) or ast
 

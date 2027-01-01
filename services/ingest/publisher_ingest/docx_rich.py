@@ -441,22 +441,23 @@ def read_footnotes(document, sink: Optional[MediaSink] = None) -> dict[str, list
     return notes
 
 
-def block_children(container: etree._Element):
-    """The `w:p` and `w:tbl` of a body, cell or text box, in document order.
+def block_children(container: etree._Element, tags: tuple[str, ...] = (f"{W}p", f"{W}tbl")):
+    """The `w:p` and `w:tbl` of a body, cell or text box, in document order; or,
+    with `tags`, a table's rows or a row's cells.
 
-    Block-level content controls and custom XML are looked through: a publisher's
+    Content controls and custom XML are looked through: a publisher's
     template routinely wraps whole paragraphs in `w:sdt`, and a walk of direct
     children alone skipped every one.
     """
     for child in container:
-        if child.tag in (f"{W}p", f"{W}tbl"):
+        if child.tag in tags:
             yield child
         elif child.tag == f"{W}sdt":
             content = child.find(f"{W}sdtContent")
             if content is not None:
-                yield from block_children(content)
+                yield from block_children(content, tags)
         elif child.tag == f"{W}customXml":
-            yield from block_children(child)
+            yield from block_children(child, tags)
 
 
 def blocks_of(
@@ -543,9 +544,10 @@ def table_block(
     rows: list[dict] = []
     sources: list[str] = []
 
-    for tr in tbl.findall(f"{W}tr"):
+    table_rows = list(block_children(tbl, (f"{W}tr",)))
+    for tr in table_rows:
         cells: list[dict] = []
-        for tc in tr.findall(f"{W}tc"):
+        for tc in block_children(tr, (f"{W}tc",)):
             content, texts = blocks_of(tc, part, footnotes=footnotes,
                                        footnote_refs=footnote_refs, sink=sink)
             sources.extend(texts)
@@ -565,8 +567,7 @@ def table_block(
         return None, sources
     # `w:tblHeader` marks a row that repeats across page breaks -- the only
     # header signal a plain manuscript carries.
-    first = tbl.find(f"{W}tr")
-    if first is not None and first.find(f"{W}trPr/{W}tblHeader") is not None:
+    if table_rows[0].find(f"{W}trPr/{W}tblHeader") is not None:
         rows[0]["attrs"] = {"header": True}
     return {"type": "table", "content": rows}, sources
 

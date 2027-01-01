@@ -217,6 +217,14 @@ class TestONIXWriter:
         assert ("<Language>" in text) == (code is not None)
         assert code is None or f"<LanguageCode>{code}</LanguageCode>" in text
 
+    @pytest.mark.parametrize("pages", [312, 0, None])
+    def test_onix_page_count_is_the_given_one_or_absent(self, tmp_path, pages):
+        from publisher_onix import ONIXWriter
+        ast = {"metadata": {"title": "T"}, "body": [{"content": [{}] * 100}]}
+        text = ONIXWriter(ast, page_count=pages).write(tmp_path / "book").read_text(encoding="utf-8")
+        assert ("<Extent>" in text) == bool(pages)
+        assert not pages or f"<ExtentValue>{pages}</ExtentValue>" in text
+
     def test_onix_contains_title(self):
         from publisher_onix import ONIXWriter
         ast = {

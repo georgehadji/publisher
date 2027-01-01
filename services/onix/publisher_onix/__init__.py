@@ -55,8 +55,8 @@ def _onix_language(tag: str | None) -> str | None:
 class ONIXWriter:
     """Generates ONIX 3.0 metadata from a Book AST."""
     
-    def __init__(self, ast: dict, sent_at: str | None = None):
-        self.ast = ast
+    def __init__(self, ast: dict, sent_at: str | None = None, page_count: int | None = None):
+        self.page_count = page_count   # as paginated; the record has none if that is not known
         self.metadata = ast.get("metadata", {})
         # See module note: reproducible, not wall-clock.
         self._sent_at = _reproducible_utc(sent_at)
@@ -110,10 +110,11 @@ class ONIXWriter:
             ET.SubElement(lang_el, "LanguageCode").text = lang
         
         # Extent (page count)
-        extent = ET.SubElement(product, "Extent")
-        ET.SubElement(extent, "ExtentType").text = "00"  # main content
-        ET.SubElement(extent, "ExtentValue").text = str(self._page_count())
-        ET.SubElement(extent, "ExtentUnit").text = "03"  # pages
+        if self.page_count:
+            extent = ET.SubElement(product, "Extent")
+            ET.SubElement(extent, "ExtentType").text = "00"  # main content
+            ET.SubElement(extent, "ExtentValue").text = str(self.page_count)
+            ET.SubElement(extent, "ExtentUnit").text = "03"  # pages
         
         # Publisher
         pub = ET.SubElement(product, "PublishingDetail")
@@ -132,11 +133,6 @@ class ONIXWriter:
         
         return output_path
     
-    def _page_count(self) -> int:
-        body = self.ast.get("body", [])
-        total = sum(len(ch.get("content", [])) for ch in body)
-        return max(total // 20, 1)  # rough estimate
-
 
 def generate_onix(ast_path: str | Path, output_path: str | Path) -> Path:
     """Convenience: load AST JSON and generate ONIX."""

@@ -15,7 +15,7 @@ from publisher_cas import ContentAddressedStore, CasConfig, MediaType
 
 @stage(
     name="package",
-    version=4,  # v4: no wall-clock timestamps; the manifest is a function of its inputs (W10).
+    version=5,  # v5: no build id, which a cached report took from another build. v4: no wall-clock timestamps; the manifest is a function of its inputs (W10).
     # `preflight_report` is a required, non-root input: its schema (preflight/1) is
     # produced only by the `preflight` stage, so the DAG makes it structurally
     # impossible to reach `package` without a preflight verdict having run first
@@ -62,7 +62,6 @@ def package(ctx: StageCtx, preflight_report: str | None = None, **kwargs) -> Sta
 
     manifest = {
         "schema": "manifest/1",
-        "buildId": ctx.build_id,
         "toolchain": {
             "images": {},
             "engines": {"pipeline": "tracer-bullet-v1"},

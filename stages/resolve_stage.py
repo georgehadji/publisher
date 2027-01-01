@@ -33,7 +33,7 @@ from publisher_structure.overrides import (
 
 @stage(
     name="resolve",
-    version=9,   # v9: a paragraph that holds an equation cannot become a chapter title. v8: a split on a block inside a back-matter section moves that section
+    version=10,  # v10: deleting a paragraph deletes its notes, and a break is inserted after them. v9: a paragraph that holds an equation cannot become a chapter title. v8: a split on a block inside a back-matter section moves that section
                  # (and the back matter before it) into the body first; end_body on a
                  # section a split already moved is a no-op (F1). Logged ops apply now.
                  # v7: ast/1 lets alsoBy/aboutTheAuthor open the book (B4), so a
