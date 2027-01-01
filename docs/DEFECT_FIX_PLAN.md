@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9, H10 and H11 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9, H10, H11 and H12 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -387,6 +387,10 @@ CSS, Typst, EPUB and IDML. Reviewer operations on a list item must work or refus
 
 1. **Refuse.** `docx_to_ast` raises `IngestError` naming the heading or caption, and suggests typing
    the equation as text or moving it to the paragraph below.
+   **As built.** Only chapter titles and figure captions are refused, because only they are plain
+   strings. A heading inside a chapter, and a title in the front or back matter, keep their equation.
+   A line of capitals around an equation, with no heading style, is a paragraph scored for review: in a
+   book of mathematics it is as likely a formula as a title, and refusing the book for it would be wrong.
 2. **Support, only when a real manuscript needs it.** Add optional `titleContent` and
    `captionContent`, inline nodes beside the plain string. The string remains the source for the
    contents list, running heads, ONIX and `retitle`; the renderers prefer the inline form in the

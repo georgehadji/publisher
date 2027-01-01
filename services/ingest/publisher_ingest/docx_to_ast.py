@@ -452,7 +452,10 @@ def _read_blocks(document, store_media, queue):
         upper = short and _is_upper(text)
         styled = style.startswith("Heading")
         toc_entry = style.lower().startswith("toc ")
-        is_heading = bool(text) and short and (upper or styled) and not toc_entry
+        # Capitals around an equation ("ΑΝ x = 1") are as likely a line of
+        # mathematics as a title: a paragraph, scored for review below (DH33).
+        guessed = upper and not styled and _has_equation(nodes[:1])
+        is_heading = bool(text) and short and (upper or styled) and not toc_entry and not guessed
         confidence = None
         if is_heading:
             confidence = (STYLED_UPPER_HEADING if upper and styled
@@ -467,7 +470,7 @@ def _read_blocks(document, store_media, queue):
                           "content": nodes[0]["content"], "confidence": bold_confidence}, *nodes[1:]]
         if (not is_heading and not toc_entry and short and len(nodes) == 1
                 and nodes[0].get("type") == "paragraph"
-                and any(p.match(text.strip()) for p in CHAPTER_TITLE_PATTERNS)):
+                and (guessed or any(p.match(text.strip()) for p in CHAPTER_TITLE_PATTERNS))):
             # A chapter title nobody styled ("Chapter 3" in body text). Scored
             # wherever it stands, front and back matter included (B6).
             nodes = [{**nodes[0], "confidence": TITLE_LIKE_PARAGRAPH}]
@@ -760,6 +763,18 @@ def _assign_source_refs(ast: dict) -> None:
         walk(ast.get(root))
 
 
+def _has_equation(nodes: Sequence[dict]) -> bool:
+    return any(child.get("type") == "math" for node in nodes if node.get("type") == "paragraph"
+               for child in node["content"])
+
+
+def _refuse_equation(what: str, text: str) -> None:
+    """Titles and captions are plain strings in the schema, so an equation in one
+    became an unreadable character and was lost (DH33)."""
+    raise IngestError(f"The {what} {text.replace(EQUATION, '[equation]')[:120]!r} holds an equation, which a "
+                      f"{what} cannot carry. Type the equation as text, or move it to the paragraph below.")
+
+
 def _attach_captions(nodes) -> None:
     """Move a caption the author typed as prose under a figure into that
     figure's `caption` (W9). The paragraph is REMOVED, so the text moves rather
@@ -781,6 +796,8 @@ def _attach_captions(nodes) -> None:
                     and isinstance(following, dict) and following.get("type") == "paragraph"):
                 text = _node_text(following).strip()
                 if CAPTION.match(_fold(text)) and len(text) <= MAX_CAPTION_CHARS:
+                    if _has_equation([following]):
+                        _refuse_equation("caption", text)
                     node["attrs"]["caption"] = text
                     del nodes[i + 1]
         i += 1
@@ -859,7 +876,8 @@ def docx_to_ast(
     that hash. Omit it only for manuscripts known to have no images -- a
     picture met with no sink raises rather than being silently dropped.
 
-    Raises `IngestError` if any DOCX text would be lost.
+    Raises `IngestError` if any DOCX text would be lost, an equation in a
+    chapter title or a caption included.
     """
     source = Path(path)
     if not source.exists():
@@ -947,6 +965,8 @@ def docx_to_ast(
             back_matter[-1]["content"].extend([*title_paragraphs, *content])
             continue
 
+        if _has_equation(title_lines):
+            _refuse_equation("chapter title", section_title)
         chapter_number += 1
         chapter = {
             "type": "chapter",
