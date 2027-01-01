@@ -41,7 +41,7 @@ roadmap's own "logged, not scheduled" framing).
 Two submodules, split deliberately:
   queues.py           -- `discover_queues()`. Imports `publisher_stages`
                           freely; never imported by a workflow-defining file.
-  temporal_runtime.py -- `BuildWorkflow`, `run_stage_activity`, `run_workers`.
+  temporal_runtime.py -- `BuildWorkflow`, `StageActivities`, `run_workers`.
                           Free of any `publisher_stages` import at module
                           top level -- see its own docstring for why.
 """
@@ -54,7 +54,7 @@ from .temporal_runtime import (
     StageActivityInput,
     StageActivityOutput,
     build_worker,
-    run_stage_activity,
+    StageActivities,
     run_workers,
 )
 
@@ -66,6 +66,6 @@ __all__ = [
     "StageActivityInput",
     "StageActivityOutput",
     "build_worker",
-    "run_stage_activity",
+    "StageActivities",
     "run_workers",
 ]

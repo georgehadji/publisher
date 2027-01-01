@@ -125,7 +125,6 @@ def test_a_build_another_worker_took_over_is_left_to_it(monkeypatch):
     monkeypatch.setattr(worker_temporal, "plan", lambda *_: SimpleNamespace(order=["extract", "package"]))
     monkeypatch.setattr(worker_temporal, "PROGRESS_POLL_S", 0.01)
     monkeypatch.setattr(worker_temporal.worker, "_initial_inputs_for", lambda *_: {})
-    monkeypatch.setattr(worker_temporal.worker, "_dsn", lambda: "postgresql://unused/unused")
     monkeypatch.setattr(_Cursor, "rowcount", 0)
     conn = _Conn()
     with pytest.raises(worker_temporal.worker.LeaseLost):
@@ -133,6 +132,40 @@ def test_a_build_another_worker_took_over_is_left_to_it(monkeypatch):
             conn, {"id": "b1", "tenant_id": "t1", "attempt": 1},
             SimpleNamespace(start_workflow=start_workflow)), 10))
     assert [sql.split()[:2] for sql, _ in conn.statements] == [["UPDATE", "builds"]]
+
+
+def test_no_secret_reaches_the_workflow_history(monkeypatch):
+    """DH34: Temporal keeps the workflow's input in readable form."""
+    from types import SimpleNamespace
+
+    from temporalio.converter import default as converter
+
+    key = {"api_key": "sk-secret-key"}
+    monkeypatch.setenv("OPENROUTER_API_KEY", key["api_key"])
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:secret-password@db/p")
+    inputs = {"ingest": {"docx_path": "/cas/book", "title": "Book"},
+              "design-compile": {"designspec_path": None, "profile_name": "Generic 6x9"},
+              "finish-gs": {"profile_name": "Generic 6x9"}, "preflight": {"profile_name": "Generic 6x9"},
+              "structure-infer": key, "structure-propose": key, "layout-review": key}
+    monkeypatch.setattr(worker_temporal.worker, "_initial_inputs_for", lambda *_: inputs)
+    sent = []
+
+    class Sent(Exception):
+        pass
+
+    async def start_workflow(_run, wf_input, **_kwargs):
+        sent.append(wf_input)
+        raise Sent
+
+    with pytest.raises(Sent):
+        asyncio.run(worker_temporal._run_build_via_temporal(
+            _Conn(), {"id": "b1", "tenant_id": "t1", "attempt": 1}, SimpleNamespace(start_workflow=start_workflow)))
+
+    payload = b"".join(p.data for p in converter().payload_converter.to_payloads(sent))
+    assert b"/cas/book" in payload and b"secret" not in payload
+    named = {stage: names for stage, names in sent[0].credentials_by_stage.items() if names}
+    assert named == {stage: ["api_key"] for stage in ("structure-infer", "structure-propose", "layout-review")}
+    assert set(named) <= set(sent[0].order), "the key's stages still run"
 
 
 @pytest.mark.requires_temporal
@@ -150,7 +183,6 @@ def test_a_reclaimed_build_attaches_to_its_running_workflow(monkeypatch):
     monkeypatch.setattr(worker_temporal, "build_registry", lambda config: registry)
     monkeypatch.setattr(worker_temporal, "plan", lambda registry, inputs: SimpleNamespace(order=order))
     monkeypatch.setattr(worker_temporal.worker, "_initial_inputs_for", lambda conn, build, registry: {})
-    monkeypatch.setattr(worker_temporal.worker, "_dsn", lambda: "postgresql://unused/unused")
 
     async def scenario():
         ran, started, release = [], asyncio.Event(), asyncio.Event()
@@ -170,7 +202,7 @@ def test_a_reclaimed_build_attaches_to_its_running_workflow(monkeypatch):
                 await env.client.start_workflow(
                     BuildWorkflow.run,
                     BuildWorkflowInput(build_id="attach", order=order, initial_inputs={}, cas_root="/data/cas",
-                                       database_url="postgresql://unused/unused", queue_by_stage=queues,
+                                       queue_by_stage=queues,
                                        timeout_by_stage={name: 60 for name in order}),
                     id="build-attach", task_queue=ORCHESTRATOR_TASK_QUEUE)
                 await asyncio.wait_for(started.wait(), 30)

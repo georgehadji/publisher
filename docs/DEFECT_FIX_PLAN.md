@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2 and H5 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H5 and H6 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -231,8 +231,8 @@ class StageActivities:
    the variable.
 4. `docker-compose.yml`: give `worker-temporal-render` a `DATABASE_URL`, rewrite the comment above it
    that says it has none on purpose, and publish 8233 on `127.0.0.1` only.
-5. Make the `role=worker` process stop when asked. It sets a flag that nothing reads
-   (`worker_temporal.py:302`). This is suspected, not confirmed: reproduce it first.
+5. Make the process stop when asked. Reproduced: with `role=worker` it set a flag that nothing read,
+   and the orchestrator hung after its claim loop had ended. Docker killed both.
 
 **Tests:** serialise the workflow input built from a known key and password, and assert that neither
 appears in it. This needs no Temporal server, so it runs in the default suite.

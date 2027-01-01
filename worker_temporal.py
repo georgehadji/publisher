@@ -81,7 +81,8 @@ from publisher_exec import plan
 from publisher_stages import Diagnostic, ErrorKind, StageError, build_registry
 from publisher_orchestration import discover_queues, ORCHESTRATOR_TASK_QUEUE
 from publisher_orchestration.temporal_runtime import (
-    STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityOutput, run_workers)
+    CREDENTIAL_ENV, STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivities,
+    StageActivityOutput, run_workers)
 from temporalio.client import Client
 from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError
@@ -112,7 +113,7 @@ def _queues_from_env() -> list[str]:
 
 def _stage_failure(exc: BaseException) -> dict | None:
     """What a refusing stage's `ApplicationError` carried (`publisher_orchestration.
-    temporal_runtime.run_stage_activity`), with its stage name, message and the
+    temporal_runtime.StageActivities.run_stage`), with its stage name, message and the
     outputs of the stages before it; None for any other failure."""
     while exc is not None:
         if isinstance(exc, ApplicationError) and exc.type == STAGE_ERROR and exc.details:
@@ -178,6 +179,25 @@ async def _record_progress(conn, lease: worker.Lease, tenant_id: str, registry, 
     _record_outputs(conn, lease, tenant_id, registry, order, done, recorded)
 
 
+def _workflow_input(build_id: str, registry, order: list[str], initial_inputs: dict) -> BuildWorkflowInput:
+    """What Temporal stores in its history, so it names credentials and never
+    holds one (CREDENTIAL_ENV)."""
+    credentials = {
+        stage: [name for name in inputs if registry.get(stage).inputs.get(name) in CREDENTIAL_ENV]
+        for stage, inputs in initial_inputs.items() if stage in order
+    }
+    return BuildWorkflowInput(
+        build_id=build_id,
+        order=list(order),
+        initial_inputs={stage: {name: value for name, value in initial_inputs[stage].items() if name not in names}
+                        for stage, names in credentials.items()},
+        credentials_by_stage=credentials,
+        cas_root=str(worker.CAS_ROOT),
+        queue_by_stage={name: registry.get(name).queue for name in order},
+        timeout_by_stage={name: registry.get(name).timeout_s for name in order},
+    )
+
+
 async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     """Raises worker.LeaseLost once another worker has claimed the build. The
     workflow is left running: its new owner attaches to it."""
@@ -208,20 +228,8 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
         )
         return
 
-    queue_by_stage = {name: registry.get(name).queue for name in execution_plan.order}
-    timeout_by_stage = {name: registry.get(name).timeout_s for name in execution_plan.order}
-    wf_input = BuildWorkflowInput(
-        build_id=build_id,
-        order=list(execution_plan.order),
-        initial_inputs=initial_inputs,
-        cas_root=str(worker.CAS_ROOT),
-        database_url=worker._dsn(),
-        queue_by_stage=queue_by_stage,
-        timeout_by_stage=timeout_by_stage,
-    )
-
     handle = await client.start_workflow(
-        BuildWorkflow.run, wf_input,
+        BuildWorkflow.run, _workflow_input(build_id, registry, execution_plan.order, initial_inputs),
         id=f"build-{build_id}", task_queue=ORCHESTRATOR_TASK_QUEUE,
         # A build reclaimed after this process restarted may still be running.
         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
@@ -301,6 +309,11 @@ async def _claim_loop(client: Client) -> int:
         await asyncio.sleep(worker.POLL_INTERVAL_S * (0.5 + random.random()))
 
 
+async def _until_stopped() -> None:
+    while not worker._stop_requested:
+        await asyncio.sleep(1)
+
+
 async def main() -> int:
     signal.signal(signal.SIGTERM, worker._handle_sigterm)
     worker._log_info(
@@ -308,39 +321,27 @@ async def main() -> int:
         address=TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE,
     )
 
-    if ROLE == "worker":
-        queues = _queues_from_env()
-        if not queues:
-            raise RuntimeError(
-                "PUBLISHER_TEMPORAL_ROLE=worker requires PUBLISHER_TEMPORAL_QUEUES "
-                "(comma-separated, e.g. 'q.composition,q.render.html')"
-            )
-        await run_workers(TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, queues, host_orchestrator=False)
-        return 0
-
-    if ROLE not in ("all", "orchestrator"):
+    if ROLE not in ("all", "orchestrator", "worker"):
         raise RuntimeError(
             f"PUBLISHER_TEMPORAL_ROLE={ROLE!r} is not one of all|orchestrator|worker"
         )
-
-    client = await Client.connect(TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE)
     if ROLE == "all":
-        registry = build_registry(worker._registry_config_from_env())
-        host_queues = list(discover_queues(registry))
+        queues = list(discover_queues(build_registry(worker._registry_config_from_env())))
     else:
-        host_queues = _queues_from_env()
+        queues = _queues_from_env()
+    if ROLE == "worker" and not queues:
+        raise RuntimeError(
+            "PUBLISHER_TEMPORAL_ROLE=worker requires PUBLISHER_TEMPORAL_QUEUES "
+            "(comma-separated, e.g. 'q.composition,q.render.html')"
+        )
 
-    worker_task = asyncio.create_task(
-        run_workers(TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, host_queues, host_orchestrator=True)
+    activities = StageActivities(worker._dsn())
+    client = await Client.connect(TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE)
+    await run_workers(
+        client, queues, activities,
+        _until_stopped() if ROLE == "worker" else _claim_loop(client),
+        host_orchestrator=ROLE != "worker",
     )
-    claim_task = asyncio.create_task(_claim_loop(client))
-    done, pending = await asyncio.wait({worker_task, claim_task}, return_when=asyncio.FIRST_COMPLETED)
-    for t in pending:
-        t.cancel()
-    for t in done:
-        exc = t.exception()
-        if exc is not None:
-            raise exc
     return 0
 
 

@@ -244,7 +244,9 @@ services:
     command: ["server", "start-dev", "--ip", "0.0.0.0"]
     profiles: ["temporal"]
     ports:
-      - "8233:8233"   # Web UI -- inspect real workflow/activity task-queue routing
+      # Web UI -- inspect real workflow/activity task-queue routing. Local only:
+      # it has no sign-in, and it shows every workflow's inputs.
+      - "127.0.0.1:8233:8233"
     networks:
       - temporal-net
     mem_limit: 512m
@@ -316,14 +318,16 @@ services:
   # -- without touching the orchestrator or the other queues' capacity,
   # which `worker`'s single-process-runs-every-stage model cannot do.
   #
-  # No DATABASE_URL, no PUBLISHER_RENDER_ENGINE: this container's stage
-  # lookups are by exact NAME against the selection-free global registry
+  # No PUBLISHER_RENDER_ENGINE: this container's stage lookups are by exact
+  # NAME against the selection-free global registry
   # (`get_registry().get(payload.stage_name)`, platform/orchestration), and
-  # its CAS root / Postgres DSN / render-engine selection all arrive as
-  # workflow payload DATA from the orchestrator, not from its own env --
-  # the only things that must be configured here are which queues to host,
-  # where Temporal is, and (see worker-temporal's comment) whether idml is
-  # registered. No llm-egress either: neither queue this pool hosts ever
+  # its CAS root and the stages to run arrive as workflow payload DATA from
+  # the orchestrator. Its DATABASE_URL (the cache index) does not: Temporal
+  # keeps payloads in readable form, so a secret comes from the environment of
+  # the process that uses it (CREDENTIAL_ENV, temporal_runtime.py). A queue
+  # whose stages take the OpenRouter key needs OPENROUTER_API_KEY where it is
+  # hosted; neither queue here does. No llm-egress either: neither queue this
+  # pool hosts ever
   # makes an external call, so it gets no network route out at all --
   # strictly tighter than `worker`'s own posture.
   worker-temporal-render:
@@ -332,6 +336,7 @@ services:
       dockerfile: Dockerfile.worker-temporal
     profiles: ["temporal"]
     environment:
+      DATABASE_URL: postgresql://publisher_worker:publisher_worker@postgres:5432/publisher
       PUBLISHER_TEMPORAL_ADDRESS: temporal:7233
       PUBLISHER_TEMPORAL_ROLE: worker
       PUBLISHER_TEMPORAL_QUEUES: "q.composition,q.render.html"
@@ -379,7 +384,7 @@ networks:
   llm-egress-uplink:
   # R1: internal -- the Temporal dev server and its workers never need a
   # route to the internet, only to each other. `temporal`'s published
-  # `8233:8233` (Web UI) works regardless, same DNAT-vs-internal distinction
+  # 8233 (Web UI) works regardless, same DNAT-vs-internal distinction
   # as dbnet/postgres above.
   temporal-net:
     internal: true
