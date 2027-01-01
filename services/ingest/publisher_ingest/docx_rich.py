@@ -196,11 +196,9 @@ def _merge_text(nodes: list[dict]) -> list[dict]:
     return merged
 
 
-def _figure_from_run(run: etree._Element, part, sink: Optional[MediaSink]) -> Optional[dict]:
-    """Build a `figure` node from a run containing a DrawingML picture."""
-    blip = run.find(f".//{A}blip")
-    if blip is None:
-        return None
+def _figure_from_blip(blip: etree._Element, run: etree._Element, part,
+                      sink: Optional[MediaSink]) -> Optional[dict]:
+    """Build a `figure` node from one DrawingML picture of the drawing `run`."""
     rid = blip.get(f"{R}embed")
     if not rid:
         return None
@@ -323,6 +321,7 @@ def _inline_runs(
                 source.append(char)
             elif tag in (f"{W}br", f"{W}cr"):
                 nodes.append({"type": "hardBreak"})
+                source.append(" ")
             elif tag in (f"{W}footnoteReference", f"{W}endnoteReference") and footnote_refs is not None:
                 # Reference recorded, NO marker text emitted. Every target
                 # engine numbers its own call -- Typst `#footnote`, CSS
@@ -336,9 +335,13 @@ def _inline_runs(
                 nodes.append({"type": "math", "content": OLE_QUEUE.get().take()})
                 source.append(EQUATION)
             elif tag in (f"{W}drawing", f"{W}pict", f"{W}object"):
-                figure = _figure_from_run(run, part, sink)
-                if figure is not None:
-                    nodes.append({"__block__": figure})
+                for blip in child.iter(f"{A}blip"):
+                    if next(blip.iterancestors(f"{W}txbxContent", child.tag)) is not child \
+                            or _hidden(blip):
+                        continue                # a text box's own picture: blocks_of below
+                    figure = _figure_from_blip(blip, child, part, sink)
+                    if figure is not None:
+                        nodes.append({"__block__": figure})
                 # ponytail: a SmartArt becomes its words, one paragraph per
                 # label, in the diagram's data order -- the layout (arrows,
                 # cycles) is lost. Render the drawing if a book needs the shape.
@@ -683,7 +686,8 @@ def source_texts(document) -> list[str]:
                 texts.append(EQUATION)          # one numbered equation; its number is not text
                 continue
             chars: list[str] = []
-            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath", f"{W}object"):
+            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath", f"{W}object",
+                                f"{W}br", f"{W}cr"):
                 # Only this paragraph's own text: a text box's paragraphs nest
                 # inside it and are counted on their own.
                 owner = next(el.iterancestors(f"{W}p"))

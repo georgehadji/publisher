@@ -404,6 +404,8 @@ def _node_text(node) -> str:
         return ""
     if node.get("type") == "text":
         return node.get("text", "")
+    if node.get("type") == "hardBreak":
+        return " "                              # docx_rich: a line break is a space
     if node.get("type") in ("math", "equation"):
         return EQUATION                         # docx_rich: its MathML is checked on its own
     return _node_text(node.get("content") or [])

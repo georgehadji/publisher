@@ -313,6 +313,8 @@ def _plain_text(node: dict) -> str:
             parts.append(child.get("text", ""))
         elif child.get("type") == "hardBreak":
             parts.append(" ")
+        elif child.get("type") == "math":
+            raise InapplicableOverride("it holds an equation, which a chapter title cannot carry")
         else:
             parts.append(_plain_text(child))
     return " ".join("".join(parts).split())
