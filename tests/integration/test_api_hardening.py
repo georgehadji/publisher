@@ -22,6 +22,7 @@ Gates (must FAIL against pre-Stage-2 code):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -36,7 +37,7 @@ import requests
 
 from conftest import (
     API_DIR, DATABASE_URL, RUN_ID, TEST_CAS_ROOT, TOKEN,
-    _headers, api_server, create_uploaded_manuscript, make_docx,
+    _argon2_hash, _free_port, _headers, api_server, create_uploaded_manuscript, make_docx,
 )
 # conftest puts tests/ on sys.path, and pytest imports it before this module.
 from proc_control import kill_tree, new_session_kwargs
@@ -323,3 +324,100 @@ def test_sse_pushes_notified_events(api_server, db, make_docx):
         assert any("stage.progress" in l for l in lines), (
             f"SSE must push the NOTIFY'd stage event without polling: {lines}"
         )
+
+
+def test_a_reused_key_does_not_replay_another_routes_response(api_server):
+    """Keyed on the header alone, any second route answered with the first's
+    stored response -- a webhook's signing secret included -- and did nothing."""
+    headers = _headers("u5reuse")
+    hook = requests.post(f"{api_server}/v1/webhooks", headers=headers,
+                         json={"url": "https://93.184.216.34/h", "events": ["build.completed"]})
+    title = requests.post(f"{api_server}/v1/titles", headers=headers, json={"title": "Reused key"})
+    assert "secret" in hook.json(), hook.text
+    assert "secret" not in title.json() and title.json()["title"] == "Reused key"
+
+
+# ── H4: admission limit, its retries, and simultaneous uploads ──
+
+
+@pytest.fixture(scope="module")
+def strict_api():
+    """A server admitting one build at a time, whose clock stands still: every
+    upload arrives in the same millisecond."""
+    port = _free_port()
+    proc = _spawn_api({
+        "PORT": str(port),
+        "DATABASE_URL": DATABASE_URL,
+        "PUBLISHER_API_TOKENS": f"{_argon2_hash(TOKEN)}:strict-{RUN_ID}",
+        "PUBLISHER_CAS_ROOT": str(TEST_CAS_ROOT),
+        "PUBLISHER_MAX_QUEUED_BUILDS_PER_TENANT": "1",
+        "NODE_OPTIONS": "--import=data:text/javascript,const/**/t=Date.now();Date.now=()=>t",
+    })
+    try:
+        _wait_for_health(port, 200, timeout_s=120)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        kill_tree(proc)
+
+
+def _manuscript(base: str, tag: str) -> dict:
+    title = requests.post(f"{base}/v1/titles", json={"title": tag}, headers=_headers(f"{tag}t")).json()
+    return requests.post(f"{base}/v1/titles/{title['id']}/manuscripts", json={},
+                         headers=_headers(f"{tag}m")).json()
+
+
+def _build(base: str, document_id: str, idem: str) -> requests.Response:
+    return requests.post(f"{base}/v1/builds", headers=_headers(idem),
+                         json={"documentId": document_id, "designId": "d1", "profileIds": ["Generic 6x9"]})
+
+
+def test_simultaneous_builds_respect_the_limit_and_a_refused_one_can_retry(strict_api, db):
+    document = _manuscript(strict_api, "h4limit")["manuscriptId"]
+    codes: dict[str, int] = {}
+    threads = [threading.Thread(target=lambda k=f"h4limit{i}": codes.update({k: _build(strict_api, document, k).status_code}))
+               for i in range(4)]
+    with db.cursor() as cur:
+        # Inserts wait for this lock and counts do not, so requests that are not
+        # serialised all count zero builds before any of them is stored.
+        cur.execute("LOCK TABLE builds IN SHARE MODE")
+        for t in threads:
+            t.start()
+        time.sleep(2)
+    db.commit()
+    for t in threads:
+        t.join(timeout=30)
+    assert sorted(codes.values()) == [201, 429, 429, 429]
+
+    with db.cursor() as cur:
+        cur.execute("UPDATE builds SET status = 'failed' WHERE document_id = %s", (document,))
+    db.commit()
+    refused = next(key for key, code in codes.items() if code == 429)
+    assert _build(strict_api, document, refused).status_code == 201     # not the stored 429
+
+
+def test_simultaneous_uploads_to_one_manuscript_keep_their_own_bytes(strict_api, db):
+    manuscript = _manuscript(strict_api, "h4upload")
+    both_open = threading.Barrier(2, timeout=30)
+    stored: dict[bytes, dict] = {}
+
+    def upload(mark: bytes) -> None:
+        def body():
+            yield b"PK" + mark * 30_000
+            time.sleep(0.5)         # the server has opened its temporary file
+            both_open.wait()
+            yield mark * 30_000
+        stored[mark] = requests.put(
+            f"{strict_api}{manuscript['uploadUrl']}", data=body(),
+            headers={**_headers(f"h4upload{mark.decode()}"),
+                     "Content-Type": "application/octet-stream"}).json()
+
+    threads = [threading.Thread(target=upload, args=(m,)) for m in (b"a", b"b")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    for mark in (b"a", b"b"):
+        digest = hashlib.sha256(b"PK" + mark * 60_000).hexdigest()
+        blob = TEST_CAS_ROOT / digest[:2] / digest[2:4] / digest
+        assert blob.exists(), stored
+        assert hashlib.sha256(blob.read_bytes()).hexdigest() == digest
