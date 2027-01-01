@@ -24,9 +24,23 @@ const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 const MAX_QUEUED_BUILDS_PER_TENANT = parseInt(process.env.PUBLISHER_MAX_QUEUED_BUILDS_PER_TENANT ?? '50', 10);
 
 export async function registerBuilds(server: FastifyInstance): Promise<void> {
-  server.post<{ Body: { documentId: string; designId: string; profileIds: string[]; mode?: string } }>(
+  server.post<{ Body: { documentId: string; designId?: string; profileIds: string[]; mode?: string } }>(
     '/v1/builds',
-    { config: { auth: 'tenant' } },
+    {
+      config: { auth: 'tenant' },
+      schema: {
+        body: {
+          type: 'object',
+          required: ['documentId', 'profileIds'],
+          properties: {
+            documentId: { type: 'string', minLength: 1 },
+            designId: { type: 'string' },
+            profileIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+            mode: { enum: ['proof', 'final'] },
+          },
+        },
+      },
+    },
     async (request, reply) => {
       const { documentId, designId, profileIds, mode = 'proof' } = request.body;
       // The document (structured manuscript) being built must belong to the

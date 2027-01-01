@@ -6,7 +6,7 @@
  * `createApp()` builds the app with no side effects, so E0.4's vitest suite
  * can import and exercise it (via `.inject()`) without binding a real port.
  */
-import Fastify from 'fastify';
+import Fastify, { type FastifyError } from 'fastify';
 import './types.js';
 import type { AuthRequirement } from './types.js';
 import { registerAuthAndSecurity } from './plugins.js';
@@ -73,6 +73,19 @@ export async function createApp() {
     // body parser.
     bodyLimit: 1 * 1024 * 1024,
     ajv: AJV_OPTIONS,
+    // Addresses or CIDR ranges of the proxies in front of this API,
+    // comma-separated. Unset, `request.ip` is the peer: behind a proxy, all its
+    // callers then share one limit on unknown tokens. Never trust every peer, or
+    // a caller picks its own address in X-Forwarded-For.
+    trustProxy: process.env.PUBLISHER_TRUST_PROXY || false,
+  });
+
+  // The one error boundary: what the caller got wrong keeps Fastify's answer;
+  // anything else is ours, so it is logged and its message stays here.
+  server.setErrorHandler((error: FastifyError, request, reply) => {
+    if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) return reply.send(error);
+    request.log.error({ err: error }, 'request failed');
+    return reply.code(500).send({ error: 'internal error' });
   });
 
   // E0.4 -- route-coverage meta-test needs to enumerate every registered

@@ -1,5 +1,6 @@
 /**
- * The event stream's two edges no ordinary request reaches: a caller who leaves
+ * The build request's body, and the event stream's two edges no ordinary
+ * request reaches: a caller who leaves
  * while the server waits for a LISTEN connection, and a cross-origin reader.
  */
 import { once } from 'node:events';
@@ -7,7 +8,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import cors from '@fastify/cors';
 import Fastify from 'fastify';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../db.js', () => ({
   loadOwned: vi.fn(async () => ({ id: 'build-1', status: 'running' })),
@@ -16,7 +17,8 @@ vi.mock('../db.js', () => ({
   withTenant: vi.fn(async () => ({ rows: [] })),
 }));
 
-import { openListenConnection } from '../db.js';
+import { AJV_OPTIONS } from '../app.js';
+import { loadOwned, openListenConnection } from '../db.js';
 import { registerBuilds } from './builds.js';
 
 const ORIGIN = 'http://review.test';
@@ -60,4 +62,34 @@ it('sends CORS headers with the stream', async () => {
   expect(response.headers['access-control-allow-origin']).toBe(ORIGIN);
   expect(response.headers['content-type']).toBe('text/event-stream');
   request.destroy();
+});
+
+describe('POST /v1/builds refuses a malformed body (DH41)', () => {
+  const good = { documentId: 'm1', designId: 'd1', profileIds: ['Generic 6x9'], mode: 'final' };
+  let strict: ReturnType<typeof Fastify>;
+  beforeEach(async () => {
+    strict = Fastify({ ajv: AJV_OPTIONS });
+    await registerBuilds(strict);
+  });
+  afterEach(() => strict.close());
+
+  it.each([
+    ['no body', undefined],
+    ['no document', { ...good, documentId: undefined }],
+    ['a number as document', { ...good, documentId: 7 }],
+    ['no profiles', { ...good, profileIds: undefined }],
+    ['an empty profile list', { ...good, profileIds: [] }],
+    ['a profile that is not a list', { ...good, profileIds: 'Generic 6x9' }],
+    ['a profile that is not text', { ...good, profileIds: [null] }],
+    ['an unknown mode', { ...good, mode: 'draft' }],
+  ])('%s -> 400', async (_name, payload) => {
+    vi.mocked(loadOwned).mockClear();
+    expect((await strict.inject({ method: 'POST', url: '/v1/builds', payload })).statusCode).toBe(400);
+    expect(loadOwned).not.toHaveBeenCalled();
+  });
+
+  it.each([good, { documentId: 'm1', profileIds: ['Generic 6x9'] }])('a well-formed body reaches the handler', async (payload) => {
+    vi.mocked(loadOwned).mockResolvedValueOnce(null as never);
+    expect((await strict.inject({ method: 'POST', url: '/v1/builds', payload })).statusCode).toBe(404);
+  });
 });
