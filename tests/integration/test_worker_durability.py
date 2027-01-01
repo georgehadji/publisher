@@ -175,3 +175,68 @@ def test_a_second_cache_put_replaces_the_entry(db, db_url):
         with db.cursor() as cur:
             cur.execute("DELETE FROM cache_index WHERE cache_key = %s", (key,))
         db.commit()
+
+
+def test_a_worker_that_lost_its_lease_does_not_overwrite_the_result(db, worker_module, register_tenant):
+    """Its build was reclaimed and completed; failing late must not undo that."""
+    ms_id = register_tenant("u1-late")
+    build_id = f"test-{RUN_ID}-late"
+    insert_build(db, build_id, ms_id, "test-tenant-u1-late")
+    with db.cursor() as cur:
+        cur.execute("UPDATE builds SET status = 'completed' WHERE id = %s", (build_id,))
+    worker_module._fail(db, build_id, "infra", "late")
+    with db.cursor() as cur:
+        cur.execute("SELECT status, error_kind FROM builds WHERE id = %s", (build_id,))
+        assert tuple(cur.fetchone()) == ("completed", None)
+
+
+def test_a_connection_lost_while_claiming_does_not_end_the_worker(db, worker_module, monkeypatch):
+    """DH25: resetting the role on the dead connection raises InterfaceError,
+    which is not an OperationalError and used to escape the poll loop."""
+    claim, claims = worker_module._claim_build, []
+
+    class DyingCursor(psycopg2.extras.RealDictCursor):
+        def execute(self, *args):
+            with db.cursor() as cur:
+                cur.execute("SELECT pg_terminate_backend(%s)", (self.connection.get_backend_pid(),))
+            db.commit()
+            return super().execute(*args)
+
+    def claim_build(conn):
+        claims.append(conn)
+        if len(claims) == 2:
+            monkeypatch.setattr(worker_module, "_stop_requested", True)
+            return None
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg2.extras, "RealDictCursor", DyingCursor)
+            return claim(conn)
+
+    monkeypatch.setattr(worker_module, "_claim_build", claim_build)
+    monkeypatch.setattr(worker_module, "POLL_INTERVAL_S", 0.01)
+    handler = signal.getsignal(signal.SIGTERM)
+    try:
+        assert worker_module.main() == 0
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+    assert len(claims) == 2, "it reconnected and polled again"
+
+
+def test_the_worker_s_own_role_can_read_the_title(db, db_url, worker_module, make_docx, register_tenant):
+    """DH3, migration 008. The other tests connect as the owner, who may read
+    everything; without the grant every production build would fail."""
+    tenant = "test-tenant-u1-title"
+    ms_id = register_tenant(tenant)
+    set_manuscript_source(db, ms_id, make_docx("Chapter 1", "Text."))
+    with db.cursor() as cur:
+        cur.execute("SELECT t.title FROM titles t JOIN manuscripts m ON m.title_id = t.id WHERE m.id = %s", (ms_id,))
+        title = cur.fetchone()[0]
+    db.commit()
+    conn = psycopg2.connect(db_url.replace("publisher:publisher@", "publisher_worker:x@"))
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        registry = worker_module.build_registry(worker_module._registry_config_from_env())
+        build = {"id": "b", "document_id": ms_id, "tenant_id": tenant, "profile_ids": ["Generic 6x9"]}
+        assert worker_module._initial_inputs_for(conn, build, registry)["ingest"]["title"] == title
+    finally:
+        conn.close()

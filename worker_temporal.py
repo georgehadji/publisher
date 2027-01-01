@@ -83,6 +83,7 @@ from publisher_orchestration import discover_queues, ORCHESTRATOR_TASK_QUEUE
 from publisher_orchestration.temporal_runtime import (
     STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityOutput, run_workers)
 from temporalio.client import Client
+from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError
 
 # Same env-parsed flag worker.py's own module scope reads -- both entry
@@ -215,6 +216,8 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     handle = await client.start_workflow(
         BuildWorkflow.run, wf_input,
         id=f"build-{build_id}", task_queue=ORCHESTRATOR_TASK_QUEUE,
+        # A build reclaimed after this process restarted may still be running.
+        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
     )
 
     recorded: set[str] = set()
@@ -282,7 +285,7 @@ async def _claim_loop(client: Client) -> int:
                 await _run_build_via_temporal(conn, build, client)
                 worker._CURRENT_BUILD.clear()
                 continue
-        except psycopg2.OperationalError as e:
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
             worker._log_info("lost the database mid-poll, reconnecting", error=str(e))
         finally:
             conn.close()

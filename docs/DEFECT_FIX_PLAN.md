@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1 is in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1 and H2 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -114,7 +114,7 @@ order, and only `stages/ingest_stage.py` carries a version that both H2 and H3 m
 | Files | `worker.py`, `worker_temporal.py`, `temporal_runtime.py`, `tracer_bullet.py`, `stages/ingest_stage.py`, `platform/db/migrations/008_worker_reads_titles.sql` |
 | Design | The title is an optional root input of `ingest`, so it is also part of the cache key. The worker supplies it; the stage never reads the database. |
 | Deploy | **Run migration 008 before starting the new worker.** Without it the worker's role may not read `titles`, and every build fails. |
-| Tests to add | A crashing stage gives up after three attempts, and a second start attaches to the running workflow (`platform/orchestration/py/tests/`, marker `requires_temporal`). A lost connection does not end the worker (`tests/integration/test_worker_durability.py`). |
+| Tests to add | A crashing stage gives up after three attempts (`platform/orchestration/py/tests/`), and a second start attaches to the running workflow (`tests/test_worker_temporal_failure.py`); both carry the marker `requires_temporal`. A lost connection does not end the worker, and the worker's own role can read the title (`tests/integration/test_worker_durability.py`). |
 
 ### H3 — Print output · DH1, DH2, DH4–DH10, DH12, DH18, DH19, DH44
 

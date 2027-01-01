@@ -25,6 +25,7 @@ from typing import Any
 
 from temporalio import activity, workflow
 from temporalio.client import Client
+from temporalio.common import RetryPolicy
 from temporalio.exceptions import ActivityError, ApplicationError
 from temporalio.worker import Worker
 
@@ -201,6 +202,9 @@ class BuildWorkflow:
                     task_queue=queue,
                     start_to_close_timeout=timedelta(
                         seconds=input.timeout_by_stage[stage_name] + ACTIVITY_TIMEOUT_MARGIN_S),
+                    # Temporal's default retries without end: a stage that crashes
+                    # every time would hold its build at `running` forever.
+                    retry_policy=RetryPolicy(maximum_attempts=3),
                 )
             except ActivityError as e:
                 cause = e.cause
