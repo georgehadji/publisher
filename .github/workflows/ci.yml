@@ -31,7 +31,10 @@ env:
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    # Pinned: when `ubuntu-latest` became 26.04 (Ghostscript 10.06.0), three
+    # tests that run Ghostscript failed here; the cause is not known yet.
+    # 24.04 has 10.02.1, the worker image 10.05.1.
+    runs-on: ubuntu-24.04
     env:
       # E2.2/E3.2 interaction found verifying E3.1 against a real build:
       # deadline_mw runs a stage on a background thread, and glibc gives a

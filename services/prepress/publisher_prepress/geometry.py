@@ -88,10 +88,11 @@ def cover_dimensions(
     """
     Calculate cover dimensions (width × height) including bleed and spine.
     
-    Cover width = (trim.width + bleed.inside + bleed.outside) × 2 + spine
+    One sheet: back, spine, front. It bleeds at its outer edges only.
+    Cover width = trim.width × 2 + spine + bleed.outside × 2
     Cover height = trim.height + bleed.top + bleed.bottom
     """
-    cover_w = (trim.width + bleed.inside + bleed.outside) * 2 + spine_mm
+    cover_w = trim.width * 2 + spine_mm + bleed.outside * 2
     cover_h = trim.height + bleed.top + bleed.bottom
     return (cover_w, cover_h)
 

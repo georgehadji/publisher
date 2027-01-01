@@ -16,6 +16,7 @@ from pathlib import Path
 
 import docx
 import pytest
+from docx.oxml import OxmlElement
 
 from publisher_ingest.docx_to_ast import IngestError, docx_to_ast, read_blocks
 from publisher_ingest.docx_rich import MEDIA_TYPES, sha256_hex
@@ -156,6 +157,35 @@ def test_tables_survive_as_tables(tmp_path):
     assert [r["type"] for r in rows] == ["table-row", "table-row"]
     assert len(rows[0]["content"]) == 2
     assert {t["text"] for t in _nodes_of(rows[1], "text")} == {"Attica", "1200"}
+
+
+@pytest.mark.parametrize("wrapped", ["row", "cell", "header row", "row, twice"])
+def test_a_table_row_or_cell_in_a_content_control_is_read(tmp_path, wrapped):
+    """DH40: Word's repeating sections wrap rows; the whole manuscript was refused."""
+    document = docx.Document()
+    document.add_heading("Chapter 1", 1)
+    table = document.add_table(rows=2, cols=2)
+    for i, cell in enumerate(c for row in table.rows for c in row.cells):
+        cell.text = f"cell {i}"
+    header = wrapped == "header row"
+    target = table.rows[0 if header else 1]._tr
+    if header:
+        target.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    if wrapped == "cell":
+        target = target.tc_lst[1]
+    for _ in range(2 if wrapped == "row, twice" else 1):
+        sdt, content = OxmlElement("w:sdt"), OxmlElement("w:sdtContent")
+        target.addprevious(sdt)
+        sdt.append(content)
+        content.append(target)
+        target = sdt
+    path = tmp_path / "controls.docx"
+    document.save(path)
+
+    rows = _nodes_of(docx_to_ast(path), "table")[0]["content"]
+    assert [[t["text"] for t in _nodes_of(row, "text")] for row in rows] == [
+        ["cell 0", "cell 1"], ["cell 2", "cell 3"]]
+    assert (rows[0].get("attrs") == {"header": True}) == header
 
 
 def test_images_are_stored_and_referenced(tmp_path):

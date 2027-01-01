@@ -56,6 +56,13 @@ DOC = {
 }
 
 
+# What the worker supplies to every build (worker._initial_inputs_for).
+ORDINARY_BUILD = {
+    "ingest": {"docx_path": "/fake/manuscript.docx"},
+    "design-compile": {"designspec_path": None, "profile_name": "Generic 6x9"},
+}
+
+
 def _doc_path(tmp_path: Path) -> Path:
     path = tmp_path / "doc.json"
     path.write_text(json.dumps(DOC), encoding="utf-8")
@@ -65,7 +72,7 @@ def _doc_path(tmp_path: Path) -> Path:
 # ── reachability: both are always-on, unlike the gated idml/structure-infer ──
 
 def test_epub_and_onix_are_reachable_in_an_ordinary_build():
-    reachable = plan(_selected_registry(), {"ingest": {"docx_path": "/fake/manuscript.docx"}}).order
+    reachable = plan(_selected_registry(), ORDINARY_BUILD).order
     assert "epub" in reachable
     assert "onix" in reachable
     # Reachable BECAUSE resolve is -- not vacuously true.
@@ -355,3 +362,18 @@ def test_ace_finds_no_serious_violation(tmp_path):
                        if t["earl:result"]["earl:outcome"] == "fail"
                        and t["earl:test"]["earl:impact"] in ("serious", "critical")})
     assert not blocking, blocking
+
+
+def test_onix_reports_the_pages_that_were_laid_out(tmp_path):
+    """DH38: it reported blocks divided by 20."""
+    pagemap = tmp_path / "pagemap.json"
+    pagemap.write_text(json.dumps({"schema": "pagemap/1", "pages": [{}] * 7, "chapters": []}), encoding="utf-8")
+    result = onix(_ctx(tmp_path), doc_path=str(_doc_path(tmp_path)), pagemap_path=str(pagemap))
+    h = result.artifacts[0].hash
+    content = (tmp_path / "cas" / h[:2] / h[2:4] / h).read_text(encoding="utf-8")
+    assert "<ExtentValue>7</ExtentValue>" in content
+
+
+def test_onix_waits_for_the_page_count():
+    order = plan(_selected_registry(), ORDINARY_BUILD).order
+    assert order.index("paginate") < order.index("onix")

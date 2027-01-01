@@ -6,7 +6,6 @@
   "type": "object",
   "properties": {
     "schema": { "type": "string", "enum": ["manifest/1"] },
-    "buildId": { "type": "string", "pattern": "^bld-[a-zA-Z0-9_-]+$", "maxLength": 64 },
     "tenantId": { "type": "string", "maxLength": 64 },
     "titleId": { "type": "string", "maxLength": 64 },
     "documentId": { "type": "string", "maxLength": 64 },
@@ -42,7 +41,7 @@
     "completedAt": { "type": "string", "format": "date-time" },
     "version": { "type": "integer", "minimum": 1 }
   },
-  "required": ["schema", "buildId", "toolchain", "stages", "reproductionKey"],
+  "required": ["schema", "toolchain", "stages", "reproductionKey"],
   "additionalProperties": false,
   "$defs": {
     "toolchainDigest": {

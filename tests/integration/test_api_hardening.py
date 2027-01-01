@@ -323,3 +323,15 @@ def test_sse_pushes_notified_events(api_server, db, make_docx):
         assert any("stage.progress" in l for l in lines), (
             f"SSE must push the NOTIFY'd stage event without polling: {lines}"
         )
+
+
+def test_a_title_keeps_its_language_and_refuses_a_malformed_one(api_server):
+    """DH30: what is stored here is the language the book declares."""
+    def create(idem, **body):
+        return requests.post(f"{api_server}/v1/titles", json={"title": "T", **body}, headers=_headers(idem))
+
+    made = create("lang-ok", author="A. Author", language="fr-FR").json()
+    read = requests.get(f"{api_server}/v1/titles/{made['id']}", headers=_headers("lang-read")).json()
+    assert (read["author"], read["language"]) == ("A. Author", "fr-FR")
+    assert create("lang-none").json()["language"] is None
+    assert create("lang-bad", language="French").status_code == 400
