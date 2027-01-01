@@ -77,7 +77,7 @@ export async function registerManuscripts(server: FastifyInstance): Promise<void
       });
 
       const tmpDir = path.join(CAS_ROOT, '.upload-tmp');
-      const tmp = path.join(tmpDir, `${id}-${Date.now()}`);
+      const tmp = path.join(tmpDir, `${id}-${randomBytes(9).toString('base64url')}`);
       await mkdir(tmpDir, { recursive: true });
       try {
         await pipeline(request.body as NodeJS.ReadableStream, meter, createWriteStream(tmp));

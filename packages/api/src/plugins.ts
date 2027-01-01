@@ -15,6 +15,7 @@
  * instead of open. `app.ts`'s startup assertion additionally refuses to
  * boot at all if any route has no declaration whatsoever.
  */
+import { createHash } from 'node:crypto';
 import argon2 from 'argon2';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
@@ -146,8 +147,9 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
   // the reservation (rowCount 1) and proceeds; a concurrent duplicate finds
   // the reservation (rowCount 0) and gets 409 while the original is in
   // flight, or the stored response once it has completed. onSend fills the
-  // reserved row in -- for ANY status, so a failed original replays its
-  // failure instead of leaving a perpetual 202 reservation.
+  // reserved row in, so a failed original replays its failure instead of
+  // leaving a perpetual 202 reservation -- except 429 and 5xx, which mean
+  // "try again": those release the key.
   server.addHook('onRequest', async (request, reply) => {
     if (!['POST', 'PATCH', 'PUT'].includes(request.method)) return;
     // Only tenant-zone routes have a request.tenantId to key the reservation
@@ -156,10 +158,16 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
     const auth: AuthRequirement = request.routeOptions?.config?.auth ?? 'tenant';
     if (auth !== 'tenant' && auth !== 'review') return;
 
-    const key = request.headers['idempotency-key'];
-    if (typeof key !== 'string' || !key) {
+    const header = request.headers['idempotency-key'];
+    if (typeof header !== 'string' || !header) {
       return reply.code(400).send({ error: 'Idempotency-Key header is required for mutations' });
     }
+    // A key names one caller's one request. Keyed on the header alone, a reused
+    // key replayed another route's response -- to a reviewer, a tenant's secret.
+    const caller = request.principal.kind === 'reviewer' ? request.principal.reviewer : '';
+    const key = createHash('sha256')
+      .update(JSON.stringify([caller, request.method, request.url, header]))
+      .digest('hex');
     const inserted = await withTenant(request.tenantId, (client) =>
       client.query(
         `INSERT INTO idempotency_keys (tenant_id, idem_key, status_code, body)
@@ -195,6 +203,14 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
   // responses); non-JSON payloads (SSE, binary) are skipped.
   server.addHook('onSend', async (request, reply, payload) => {
     if (!request.idemKey) return payload;
+    if (reply.statusCode === 429 || reply.statusCode >= 500) {
+      await withTenant(request.tenantId, (client) =>
+        client.query('DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2', [
+          request.tenantId, request.idemKey,
+        ])
+      ).catch((err) => request.log.error({ err }, 'could not release the idempotency key'));
+      return payload;
+    }
     try {
       const body = typeof payload === 'string' ? JSON.parse(payload) : payload;
       await withTenant(request.tenantId, (client) =>
