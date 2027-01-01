@@ -15,13 +15,14 @@
  * instead of open. `app.ts`'s startup assertion additionally refuses to
  * boot at all if any route has no declaration whatsoever.
  */
+import { createHash } from 'node:crypto';
 import argon2 from 'argon2';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { withTenant } from './db.js';
-import type { AuthRequirement } from './types.js';
+import type { AuthRequirement, Principal } from './types.js';
 
 /** E5.3 -- PUBLISHER_API_TOKENS/PUBLISHER_ADMIN_TOKENS store an argon2id
  * hash of each token, never the plaintext (T6: a leaked env dump or compose
@@ -76,7 +77,69 @@ export async function resolveReviewer(
   return null;
 }
 
+// Checking a token costs an argon2 verification per configured hash, so a
+// verified caller is remembered for a minute and an unknown token is limited.
+const CALLER_TTL_MS = 60_000;
+const MAX_CALLERS = 1_000;
+const TOKEN_CHECKS_PER_MINUTE = 30;
+
+async function identify(token: string, adminRoute: boolean): Promise<Principal | null> {
+  if (adminRoute && (await isAdminToken(token))) return { kind: 'admin' };
+  const tenantId = await resolveTenant(token);
+  if (tenantId) return { kind: 'tenant', tenantId };
+  const reviewer = await resolveReviewer(token);
+  return reviewer && { kind: 'reviewer', ...reviewer };
+}
+
 export async function registerAuthAndSecurity(server: FastifyInstance): Promise<void> {
+  // S7 -- rate-limit keyed on the TENANT, not the IP. One tenant behind one
+  // NAT used to exhaust the shared IP bucket while a distributed caller
+  // bypassed it. Fall back to IP for unauthenticated (public) routes.
+  // Registered first for createRateLimit; its own hook is added per route, so
+  // it still runs after the auth hook below.
+  await server.register(rateLimit, {
+    max: 100,
+    timeWindow: '1 minute',
+    keyGenerator: (request) => request.tenantId ?? request.ip,
+  });
+  // The prefix keeps this count apart from the limiter above: they share a store.
+  const limitTokenChecks = server.createRateLimit({
+    max: TOKEN_CHECKS_PER_MINUTE,
+    timeWindow: '1 minute',
+    keyGenerator: (request) => `token-check:${request.ip}`,
+  });
+
+  type Checked = { principal: Principal | null; retryAfterS?: number };
+  const callers = new Map<string, { expires: number; checked: Promise<Checked> }>();
+
+  /** Who a token belongs to. Concurrent requests with one token share one check. */
+  function checkToken(request: FastifyRequest, token: string, adminRoute: boolean): Promise<Checked> {
+    // The configured lists are part of the key, so a changed list applies at once.
+    const key = createHash('sha256')
+      .update(JSON.stringify([
+        adminRoute, token, process.env.PUBLISHER_API_TOKENS,
+        process.env.PUBLISHER_ADMIN_TOKENS, process.env.PUBLISHER_REVIEWER_TOKENS,
+      ]))
+      .digest('hex');
+    const known = callers.get(key);
+    if (known && known.expires > Date.now()) return known.checked;
+
+    const entry = {
+      expires: Date.now() + CALLER_TTL_MS,
+      checked: (async (): Promise<Checked> => {
+        const limit = await limitTokenChecks(request);
+        if (!limit.isAllowed && limit.isExceeded) return { principal: null, retryAfterS: limit.ttlInSeconds };
+        return { principal: await identify(token, adminRoute) };
+      })(),
+    };
+    callers.delete(key); // re-inserted last: the first entry is always the oldest
+    if (callers.size >= MAX_CALLERS) callers.delete(callers.keys().next().value!);
+    callers.set(key, entry);
+    const forget = () => { if (callers.get(key) === entry) callers.delete(key); };
+    entry.checked.then(({ principal }) => { if (!principal) forget(); }, forget);
+    return entry.checked;
+  }
+
   // ── Auth / tenancy ─────────────────────────────────────────
   server.addHook('onRequest', async (request, reply) => {
     const auth: AuthRequirement = request.routeOptions?.config?.auth ?? 'tenant';
@@ -91,14 +154,23 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
     const header = request.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
 
+    // PUBLISHER_ADMIN_TOKENS unset means the whole admin zone does not
+    // exist in this deployment -- report absent, not merely denied.
+    if (auth === 'admin' && !process.env.PUBLISHER_ADMIN_TOKENS) {
+      return reply.code(404).send({ error: 'not found' });
+    }
+    if (!token) {
+      return reply.code(401).send({ error: 'missing bearer token' });
+    }
+    const { principal, retryAfterS } = await checkToken(request, token, auth === 'admin');
+    if (retryAfterS !== undefined) {
+      return reply.code(429).header('retry-after', retryAfterS)
+        .send({ error: 'too many sign-in attempts, try again later' });
+    }
+
     if (auth === 'admin') {
-      // PUBLISHER_ADMIN_TOKENS unset means the whole admin zone does not
-      // exist in this deployment -- report absent, not merely denied.
-      if (!process.env.PUBLISHER_ADMIN_TOKENS) {
-        return reply.code(404).send({ error: 'not found' });
-      }
-      if (token && (await isAdminToken(token))) {
-        request.principal = { kind: 'admin' };
+      if (principal?.kind === 'admin') {
+        request.principal = principal;
         return;
       }
       // A token that resolves as a real TENANT identity is authenticated,
@@ -106,33 +178,23 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
       // credentials). Distinguishing the two is the point of L12/T3: an
       // admin route reached with a tenant token must not look like "no
       // token was even tried".
-      if (token && ((await resolveTenant(token)) || (await resolveReviewer(token)))) {
+      if (principal) {
         return reply.code(403).send({ error: 'admin token required' });
       }
-      return reply.code(401).send({ error: token ? 'invalid admin token' : 'missing bearer token' });
+      return reply.code(401).send({ error: 'invalid admin token' });
     }
 
     // auth === 'tenant' | 'review'
-    if (!token) {
-      return reply.code(401).send({ error: 'missing bearer token' });
-    }
-    const tenant = await resolveTenant(token);
-    if (tenant) {
-      request.tenantId = tenant;
-      request.principal = { kind: 'tenant', tenantId: tenant };
-      return;
-    }
-    const reviewer = await resolveReviewer(token);
-    if (!reviewer) {
+    if (principal?.kind !== 'tenant' && principal?.kind !== 'reviewer') {
       return reply.code(401).send({ error: 'invalid token' });
     }
     // A reviewer is authenticated, but only for the review zone: 403 on the
     // rest, as an admin route answers a tenant token.
-    if (auth !== 'review') {
+    if (principal.kind === 'reviewer' && auth !== 'review') {
       return reply.code(403).send({ error: 'a reviewer token reaches review routes only' });
     }
-    request.tenantId = reviewer.tenantId;
-    request.principal = { kind: 'reviewer', ...reviewer };
+    request.tenantId = principal.tenantId;
+    request.principal = principal;
   });
 
   // ── Idempotency-Key (U5/S3: reserve BEFORE the handler) ────
@@ -146,8 +208,9 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
   // the reservation (rowCount 1) and proceeds; a concurrent duplicate finds
   // the reservation (rowCount 0) and gets 409 while the original is in
   // flight, or the stored response once it has completed. onSend fills the
-  // reserved row in -- for ANY status, so a failed original replays its
-  // failure instead of leaving a perpetual 202 reservation.
+  // reserved row in, so a failed original replays its failure instead of
+  // leaving a perpetual 202 reservation -- except 429 and 5xx, which mean
+  // "try again": those release the key.
   server.addHook('onRequest', async (request, reply) => {
     if (!['POST', 'PATCH', 'PUT'].includes(request.method)) return;
     // Only tenant-zone routes have a request.tenantId to key the reservation
@@ -156,10 +219,16 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
     const auth: AuthRequirement = request.routeOptions?.config?.auth ?? 'tenant';
     if (auth !== 'tenant' && auth !== 'review') return;
 
-    const key = request.headers['idempotency-key'];
-    if (typeof key !== 'string' || !key) {
+    const header = request.headers['idempotency-key'];
+    if (typeof header !== 'string' || !header) {
       return reply.code(400).send({ error: 'Idempotency-Key header is required for mutations' });
     }
+    // A key names one caller's one request. Keyed on the header alone, a reused
+    // key replayed another route's response -- to a reviewer, a tenant's secret.
+    const caller = request.principal.kind === 'reviewer' ? request.principal.reviewer : '';
+    const key = createHash('sha256')
+      .update(JSON.stringify([caller, request.method, request.url, header]))
+      .digest('hex');
     const inserted = await withTenant(request.tenantId, (client) =>
       client.query(
         `INSERT INTO idempotency_keys (tenant_id, idem_key, status_code, body)
@@ -195,6 +264,14 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
   // responses); non-JSON payloads (SSE, binary) are skipped.
   server.addHook('onSend', async (request, reply, payload) => {
     if (!request.idemKey) return payload;
+    if (reply.statusCode === 429 || reply.statusCode >= 500) {
+      await withTenant(request.tenantId, (client) =>
+        client.query('DELETE FROM idempotency_keys WHERE tenant_id = $1 AND idem_key = $2', [
+          request.tenantId, request.idemKey,
+        ])
+      ).catch((err) => request.log.error({ err }, 'could not release the idempotency key'));
+      return payload;
+    }
     try {
       const body = typeof payload === 'string' ? JSON.parse(payload) : payload;
       await withTenant(request.tenantId, (client) =>
@@ -227,15 +304,6 @@ export async function registerAuthAndSecurity(server: FastifyInstance): Promise<
 
   // S5 -- security headers. @fastify/helmet wraps helmet; defaults are fine.
   await server.register(helmet);
-
-  // S7 -- rate-limit keyed on the TENANT, not the IP. One tenant behind one
-  // NAT used to exhaust the shared IP bucket while a distributed caller
-  // bypassed it. Fall back to IP for unauthenticated (public) routes.
-  await server.register(rateLimit, {
-    max: 100,
-    timeWindow: '1 minute',
-    keyGenerator: (request) => request.tenantId ?? request.ip,
-  });
 }
 
 /** Checks a token against the argon2id-hashed admin token list (U7 metrics,

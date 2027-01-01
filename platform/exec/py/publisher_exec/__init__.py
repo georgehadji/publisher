@@ -52,8 +52,9 @@ from __future__ import annotations
 import hashlib
 import os
 import tempfile
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as _FutureTimeoutError
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -288,12 +289,20 @@ def deadline_mw(invocation: StageInvocation, next_: Next) -> StageResult:
     instead of blocking the whole build (or worker) indefinitely.
     """
     remaining = (invocation.ctx.deadline - datetime.now(timezone.utc)).total_seconds()
-    pool = ThreadPoolExecutor(max_workers=1)
-    future = pool.submit(next_, invocation)
+    # A daemon thread, not a ThreadPoolExecutor: Python joins an executor's
+    # threads at exit, so one hung stage would keep the process from ending.
+    future: Future = Future()
+
+    def run() -> None:
+        try:
+            future.set_result(next_(invocation))
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True, name=f"stage-{invocation.stage_name}").start()
     try:
         result = future.result(timeout=max(remaining, 0))
     except _FutureTimeoutError:
-        pool.shutdown(wait=False)
         raise StageError(
             kind=ErrorKind.TIMEOUT,
             message=(
@@ -302,7 +311,6 @@ def deadline_mw(invocation: StageInvocation, next_: Next) -> StageResult:
             ),
             retryable=True,
         )
-    pool.shutdown(wait=False)
     return result
 
 

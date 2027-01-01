@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import os
 import time
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
-from publisher_exec import plan, run
+from publisher_exec import deadline_mw, plan, run
 from publisher_stages import ErrorKind, StageDeclaration, StageError, StageRegistry, StageResult
 
 
@@ -136,3 +138,19 @@ def test_cache_mw_serves_a_hit_on_the_second_identical_run(tmp_path):
     assert first["probe"].cache_hit is False
     assert second["probe"].cache_hit is True
     assert len(calls) == 1  # the stage function itself ran exactly once
+
+
+def test_a_hung_stage_does_not_keep_the_process_alive():
+    """Python joins a ThreadPoolExecutor's threads at exit, so a stage past its
+    deadline blocked the worker's shutdown for as long as it hung."""
+    import threading
+
+    release = threading.Event()
+    invocation = SimpleNamespace(
+        ctx=SimpleNamespace(deadline=datetime.now(timezone.utc)), stage_name="hung",
+        decl=SimpleNamespace(timeout_s=0))
+    with pytest.raises(StageError):
+        deadline_mw(invocation, lambda _inv: release.wait(30))
+    thread = next(t for t in threading.enumerate() if t.name == "stage-hung")
+    release.set()
+    assert thread.daemon

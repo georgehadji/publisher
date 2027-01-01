@@ -24,9 +24,23 @@ const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 const MAX_QUEUED_BUILDS_PER_TENANT = parseInt(process.env.PUBLISHER_MAX_QUEUED_BUILDS_PER_TENANT ?? '50', 10);
 
 export async function registerBuilds(server: FastifyInstance): Promise<void> {
-  server.post<{ Body: { documentId: string; designId: string; profileIds: string[]; mode?: string } }>(
+  server.post<{ Body: { documentId: string; designId?: string; profileIds: string[]; mode?: string } }>(
     '/v1/builds',
-    { config: { auth: 'tenant' } },
+    {
+      config: { auth: 'tenant' },
+      schema: {
+        body: {
+          type: 'object',
+          required: ['documentId', 'profileIds'],
+          properties: {
+            documentId: { type: 'string', minLength: 1 },
+            designId: { type: 'string' },
+            profileIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+            mode: { enum: ['proof', 'final'] },
+          },
+        },
+      },
+    },
     async (request, reply) => {
       const { documentId, designId, profileIds, mode = 'proof' } = request.body;
       // The document (structured manuscript) being built must belong to the
@@ -39,6 +53,8 @@ export async function registerBuilds(server: FastifyInstance): Promise<void> {
       // One withTenant/transaction for both: the admission decision and the
       // insert it gates must see the same tenant scope.
       const outcome = await withTenant(request.tenantId, async (client) => {
+        // One admission at a time per tenant, or concurrent requests all pass the count.
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`builds:${request.tenantId}`]);
         const inFlight = await client.query(
           "SELECT count(*)::int AS count FROM builds WHERE tenant_id = $1 AND status IN ('queued', 'running')",
           [request.tenantId]
@@ -171,6 +187,13 @@ export async function registerBuilds(server: FastifyInstance): Promise<void> {
         // completing in that window is lost (the old poller had a blind spot
         // of up to 500 ms; the push design must have none).
         const held = client;
+        if (closed) {
+          // The caller left while we waited for the connection: close() has
+          // already run and had nothing to release.
+          client = null;
+          held.release();
+          return;
+        }
         held.on('notification', (msg) => {
           if (!msg.payload || closed) return;
           const parsed = JSON.parse(msg.payload);
@@ -198,6 +221,7 @@ export async function registerBuilds(server: FastifyInstance): Promise<void> {
         reply.hijack();
         hijacked = true;
         reply.raw.writeHead(200, {
+          ...(reply.getHeaders() as Record<string, string>),   // hijack drops them (CORS)
           'Content-Type': 'text/event-stream',
           'Cache-Control': 'no-cache',
           Connection: 'keep-alive',

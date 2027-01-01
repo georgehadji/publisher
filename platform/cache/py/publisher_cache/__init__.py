@@ -226,7 +226,8 @@ class SqliteCacheStore(CacheStore):
         from datetime import datetime, timezone
 
         self._conn.execute(
-            "INSERT OR IGNORE INTO cache_index "
+            # put() follows a miss: an entry already here has lost its blob.
+            "INSERT OR REPLACE INTO cache_index "
             "(cache_key, stage, version, output_refs, created_at, diagnostics) VALUES (?, ?, ?, ?, ?, ?)",
             (cache_key, stage, version, json.dumps(output_refs), datetime.now(timezone.utc).isoformat(),
              json.dumps(diagnostics or {})),
@@ -270,6 +271,8 @@ class PostgresCacheStore(CacheStore):
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute(
                 "INSERT INTO cache_index (cache_key, stage, version, output_refs, created_at, diagnostics) "
-                "VALUES (%s, %s, %s, %s, now(), %s) ON CONFLICT (cache_key) DO NOTHING",
+                "VALUES (%s, %s, %s, %s, now(), %s) ON CONFLICT (cache_key) DO UPDATE SET "
+                "output_refs = EXCLUDED.output_refs, diagnostics = EXCLUDED.diagnostics, "
+                "created_at = EXCLUDED.created_at",
                 (cache_key, stage, version, self._json(output_refs), self._json(diagnostics or {})),
             )

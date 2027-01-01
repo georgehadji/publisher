@@ -58,5 +58,5 @@ export async function endSession(): Promise<void> {
 
 /** A sign-in's `next` target, only when it is a path on this site. */
 export function safeNext(next: unknown): string {
-  return typeof next === "string" && /^\/(?![/\\])/.test(next) ? next : "/";
+  return typeof next === "string" && /^\/(?![/\\])[^\t\n\r]*$/.test(next) ? next : "/";
 }

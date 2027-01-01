@@ -27,7 +27,7 @@
  */
 import argon2 from 'argon2';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { assertEveryRouteDeclaresAuth } from './app.js';
 
 const TENANT_TOKEN = 'e04-tenant-token';
@@ -170,11 +170,16 @@ function split(key: string): [string, string] {
   return [method, rest.join(' ')];
 }
 
+// Each probe comes from its own address: unknown tokens are limited per address.
+let probes = 0;
+
 async function inject(key: string, headers: Record<string, string> = {}) {
   const [method, url] = split(key);
+  probes += 1;
   return app.inject({
     method: method as any,
     url,
+    remoteAddress: `10.0.${probes >> 8}.${probes & 255}`,
     headers: { ...headers, 'idempotency-key': `e04-probe-${Math.random()}` },
   });
 }
@@ -289,4 +294,66 @@ describe('cross-tenant token is still just a token (not a bypass)', () => {
     });
     expect(res.statusCode).not.toBe(401);
   });
+});
+
+describe('unknown tokens are limited, callers are not (DH39)', () => {
+  const whoami = (token: string, remoteAddress: string) =>
+    app.inject({ method: 'GET', url: '/v1/whoami', remoteAddress, headers: { authorization: `Bearer ${token}` } });
+
+  it('answers repeated guesses with 429 before hashing, and still serves a known caller there', async () => {
+    const verify = vi.spyOn(argon2, 'verify');
+    const ip = '192.0.2.1';
+    expect((await whoami(REVIEWER_TOKEN, ip)).statusCode).toBe(200);
+
+    const guesses = [];
+    for (let i = 0; i < 31; i += 1) guesses.push((await whoami(`guess-${i}`, ip)).statusCode);
+    expect(guesses[0]).toBe(401);
+    expect(guesses[30]).toBe(429);
+
+    verify.mockClear();
+    const refused = await whoami('one-more-guess', ip);
+    expect(refused.statusCode).toBe(429);
+    expect(Number(refused.headers['retry-after'])).toBeGreaterThan(0);
+    expect((await whoami(REVIEWER_TOKEN, ip)).statusCode).toBe(200);
+    expect(verify).not.toHaveBeenCalled();
+
+    expect((await whoami('guess-elsewhere', '192.0.2.2')).statusCode).toBe(401);
+    verify.mockRestore();
+  }, 60_000);
+
+  it('checks a token once for requests that arrive together', async () => {
+    const answers = await Promise.all(Array.from({ length: 40 }, () => whoami(TENANT_TOKEN, '192.0.2.3')));
+    expect(new Set(answers.map((a) => a.statusCode))).toEqual(new Set([200]));
+  });
+
+  it('refuses a token as soon as it is removed from the configuration', async () => {
+    const configured = process.env.PUBLISHER_API_TOKENS;
+    expect((await whoami(TENANT_TOKEN, '192.0.2.4')).statusCode).toBe(200);
+    process.env.PUBLISHER_API_TOKENS = '';
+    try {
+      expect((await whoami(TENANT_TOKEN, '192.0.2.4')).statusCode).toBe(401);
+    } finally {
+      process.env.PUBLISHER_API_TOKENS = configured;
+    }
+  });
+
+  it('forgets a verified caller after a minute', async () => {
+    const now = vi.spyOn(Date, 'now');
+    const verify = vi.spyOn(argon2, 'verify');
+    const start = Date.now();
+    await whoami(TENANT_TOKEN, '192.0.2.5');
+    verify.mockClear();
+    now.mockReturnValue(start + 61_000);
+    expect((await whoami(TENANT_TOKEN, '192.0.2.5')).statusCode).toBe(200);
+    expect(verify).toHaveBeenCalled();
+    now.mockRestore();
+    verify.mockRestore();
+  });
+});
+
+it('an unexpected error is a 500 that does not say what went wrong (DH41)', async () => {
+  // The database address above has nothing listening.
+  const res = await inject('GET /v1/titles/:id', { authorization: `Bearer ${TENANT_TOKEN}` });
+  expect(res.statusCode).toBe(500);
+  expect(res.json()).toEqual({ error: 'internal error' });
 });
