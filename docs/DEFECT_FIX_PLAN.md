@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9, H10, H11 and H12 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9, H10, H11, H12 and H13 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -402,6 +402,13 @@ CSS, Typst, EPUB and IDML. Reviewer operations on a list item must work or refus
 The story links to `media/<hash>`, which is not in the package. The stage reads each picture from the
 CAS and passes the writer a `{hash: bytes}` mapping. The writer embeds them, so it stays free of I/O.
 `validate_idml` gains one rule: every image is embedded or the package is invalid.
+
+**As built.** The size is the printed book's: a pixel is 0.75 pt, and no picture is wider than the text
+or taller than 85% of the page. pandoc gave every picture the same ids, so a book with two pictures
+did not even pass `validate_idml`; each now has its own. A figure's line has automatic leading, because
+with the body's fixed leading a picture covers the text above it. The writer stated line spacing as an
+attribute, which the format does not have, so every style now states it as a property. An SVG is refused
+with a message. The alternative text is not carried.
 
 **This cannot be accepted from tests alone.** Open the result in InDesign, or at least with
 `scribus_opens` under the `external` marker, before calling it done.

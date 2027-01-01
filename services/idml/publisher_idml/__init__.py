@@ -34,9 +34,11 @@ rather than by a second AST walker that could drift from it.
 
 from __future__ import annotations
 
+import base64
 import re
 import zipfile
 from pathlib import Path
+from typing import Mapping, NamedTuple
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape, quoteattr
 
@@ -68,6 +70,8 @@ PARAGRAPH_STYLES = (
     "ParagraphStyle/Header1",
     "ParagraphStyle/Header2",
     "ParagraphStyle/Header3",
+    "ParagraphStyle/Figure",
+    "ParagraphStyle/Caption",
 )
 CHARACTER_STYLES = (
     "$ID/NormalCharacterStyle",
@@ -92,7 +96,62 @@ _APPLIED_C_RE = re.compile(r'AppliedCharacterStyle="([^"]*)"')
 # designmap is a reference into nothing; strip rather than dangle.
 _HYPERLINK_DEST_RE = re.compile(r"<HyperlinkTextDestination[^>]*/>\s*")
 
+# What InDesign calls each picture format it can hold inside the file.
+PICTURE_FORMATS = {
+    "image/png": "$ID/Portable Network Graphics (PNG)",
+    "image/jpeg": "$ID/JPEG",
+    "image/tiff": "$ID/TIFF",
+}
+PT_PER_PX = 0.75           # a CSS pixel, so a picture is the size the printed book gives it
+MAX_PICTURE_HEIGHT = 0.85  # of the page: `figure img` in rendering.emit_css
+_PICTURE_RE = re.compile(r'<Rectangle (?:(?!</Rectangle>).)*?LinkResourceURI="file:([^"]*)".*?</Rectangle>', re.S)
+
+
+class Picture(NamedTuple):
+    """One picture as the package embeds it; the caller reads the bytes."""
+    data: bytes
+    media_type: str     # a key of PICTURE_FORMATS
+    width_px: int
+    height_px: int
+
+
 XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+
+
+def _embed_pictures(icml: str, pictures: Mapping[str, Picture], room: tuple[float, float]) -> str:
+    """Replace pandoc's linked pictures with embedded ones (DH35).
+
+    pandoc links to `media/<hash>`, which no one who receives the file has, and
+    gives every picture the same Self ids. `GraphicBounds` counts pixels; the
+    picture's transform scales them to the frame, which is never larger than
+    `room`. A picture not in `pictures` stays a link, which `validate_idml` refuses.
+    """
+    count = 0
+
+    def embed(m: re.Match) -> str:
+        nonlocal count
+        picture = pictures.get(m.group(1))
+        if picture is None:
+            return m.group(0)
+        count += 1
+        # shortcut: a picture in a table cell may be wider than its column; size it by the column if that occurs.
+        scale = min(PT_PER_PX, room[0] / picture.width_px, room[1] / picture.height_px)
+        x, y = picture.width_px * scale / 2, picture.height_px * scale / 2
+        points = "".join(
+            f'<PathPointType Anchor="{p}" LeftDirection="{p}" RightDirection="{p}" />'
+            for p in (f"{a:.3f} {b:.3f}" for a, b in ((-x, -y), (-x, y), (x, y), (x, -y))))
+        return (
+            f'<Rectangle Self="upicture{count}" StrokeWeight="0" ItemTransform="1 0 0 1 {x:.3f} {-y:.3f}">'
+            '<Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>'
+            f'{points}</PathPointArray></GeometryPathType></PathGeometry></Properties>'
+            f'<Image Self="uimage{count}" ItemTransform="{scale:.6f} 0 0 {scale:.6f} {-x:.3f} {-y:.3f}">'
+            f'<Properties><GraphicBounds Left="0" Top="0" Right="{picture.width_px}" '
+            f'Bottom="{picture.height_px}" />'
+            f'<Contents><![CDATA[{base64.b64encode(picture.data).decode("ascii")}]]></Contents></Properties>'
+            f'<Link Self="ulink{count}" LinkResourceURI="file:{m.group(1)}" StoredState="Embedded" '
+            f'LinkResourceFormat="{PICTURE_FORMATS[picture.media_type]}" /></Image></Rectangle>')
+
+    return _PICTURE_RE.sub(embed, icml)
 
 
 def normalize_story_xml(icml: str) -> str:
@@ -155,10 +214,14 @@ class IDMLWriter:
     InDesign will paginate.
     """
 
-    def __init__(self, story_xml: str, *, title: str, plan: dict, page_count: int = 1):
-        self.story_xml = normalize_story_xml(story_xml)
+    def __init__(self, story_xml: str, *, title: str, plan: dict, page_count: int = 1,
+                 pictures: Mapping[str, Picture] | None = None):
         self.title = title
         self.plan = plan
+        (width, height), (top, bottom, inside, outside) = self._trim, self._margins
+        room = (width - inside - outside, min(height * MAX_PICTURE_HEIGHT, height - top - bottom))
+        # Pictures last: the style rules above would search megabytes of base64.
+        self.story_xml = _embed_pictures(normalize_story_xml(story_xml), pictures or {}, room)
         # Slack in both directions: Smart Text Reflow adds pages when the story
         # overruns and deletes the empties when it does not fill them, so an
         # approximate frame count converges on open instead of leaving overset
@@ -340,12 +403,16 @@ class IDMLWriter:
 
         def pstyle(self_id: str, name: str, **attrs) -> str:
             font = attrs.pop("_font", t["font"])
+            # IDML states leading as a property; it has no such attribute.
+            leading = attrs.pop("Leading")
+            kind = "enumeration" if leading == "Auto" else "unit"
             attr_s = " ".join(f"{k}={quoteattr(str(v))}" for k, v in attrs.items())
             return (
                 f'  <ParagraphStyle Self={quoteattr(self_id)} Name={quoteattr(name)} '
                 f"{attr_s}>\n"
                 "    <Properties>\n"
                 f"      <AppliedFont type=\"string\">{escape(font)}</AppliedFont>\n"
+                f'      <Leading type="{kind}">{leading}</Leading>\n'
                 "    </Properties>\n"
                 "  </ParagraphStyle>"
             )
@@ -381,6 +448,16 @@ class IDMLWriter:
                    _font=t["heading_font"], PointSize=t["size"],
                    Leading=t["leading"], SpaceBefore=round(t["leading"], 2),
                    Justification="LeftAlign", KeepWithNext="2"),
+            # Automatic leading: a line as tall as its picture. With the body's
+            # fixed leading a picture covers the lines above it.
+            pstyle("ParagraphStyle/Figure", "Figure",
+                   PointSize=t["size"], Leading="Auto",
+                   SpaceBefore=round(t["leading"], 2), Justification="CenterAlign",
+                   KeepWithNext="1"),
+            pstyle("ParagraphStyle/Caption", "Caption",
+                   PointSize=round(t["size"] * 0.85, 2), Leading=t["leading"],
+                   SpaceAfter=round(t["leading"], 2), Justification="CenterAlign",
+                   FontStyle="Italic"),
         ]
 
         return (
@@ -596,6 +673,7 @@ def validate_idml(path: str | Path) -> dict:
       4. every TextFrame's ParentStory resolves to a Story that exists
       5. every applied paragraph/character style is defined in Styles.xml
       6. Self ids are unique
+      7. every picture is inside the package, not a link to a file
 
     Returns a small summary dict; raises IDMLValidationError on any violation.
     """
@@ -666,6 +744,14 @@ def validate_idml(path: str | Path) -> dict:
         if undefined:
             raise IDMLValidationError(f"applied styles are not defined: {sorted(undefined)}")
 
+        for name in sorted(n for n in names if n.startswith("Stories/")):
+            for image in ElementTree.fromstring(zf.read(name)).iter("Image"):
+                link = image.find("Link")
+                uri = link.get("LinkResourceURI") if link is not None else "?"
+                if (not image.findtext("Properties/Contents") or link is None
+                        or link.get("StoredState") != "Embedded"):
+                    raise IDMLValidationError(f"{name}: picture {uri} is not embedded")
+
         selfs: list[str] = []
         for name in names:
             if name.endswith(".xml"):
@@ -683,9 +769,9 @@ def validate_idml(path: str | Path) -> dict:
 
 
 def write_idml(story_xml: str, output_path: str | Path, *, title: str, plan: dict,
-               page_count: int = 1) -> Path:
+               page_count: int = 1, pictures: Mapping[str, Picture] | None = None) -> Path:
     """Convenience wrapper: build the package and validate it before returning."""
     out = IDMLWriter(story_xml, title=title, plan=plan,
-                     page_count=page_count).write(output_path)
+                     page_count=page_count, pictures=pictures).write(output_path)
     validate_idml(out)
     return out
