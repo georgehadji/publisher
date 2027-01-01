@@ -339,7 +339,9 @@ counted from the chapter's, so the first level below a chapter is always 2. For 
 that end like sentences count, and they must reach 1,500 characters together.
 
 - **Measured:** the seven corpus manuscripts come out unchanged, and every accepted change still finds
-  its target. The real manuscript is not in the repository and was not compared.
+  its target. A real manuscript of 1.7 million characters and 17 chapters was compared on 2027-01-02
+  and also comes out unchanged, with all 3,782 edit targets. It is not in the repository. One EMF
+  picture, which ingest refuses with and without H10, was replaced by a blank image in the copy.
 - **Known limit:** parts named only by theme ("The Sea") look like chapters with sections, so their
   chapters become headings. A reviewer can `promote` them.
 - **After ingesting an affected book again:** changes accepted on a chapter that is now a heading, or
