@@ -215,7 +215,7 @@ def _check_zip_limits(source: Path) -> None:
     # v11: a heading or paragraph ingest doubts carries `confidence` -- a
     # bold sub-heading's, a title back matter folded in, a title-like
     # paragraph nobody styled (B6).
-    version=18,  # v18: a heading deeper than the chapters' level is a heading inside its chapter, no longer a chapter; adjacent headings of different levels are separate titles; a first chapter of short paragraphs is body. v17: a table row or cell inside a content control is read. v16: a line break in a heading or caption is a space; every picture of a group is read, once; the book's author and language are inputs, and an undeclared language comes from the manuscript, no longer always Greek. v15: the book's title is an input, no longer the CAS file name (a hash). v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
+    version=19,  # v19: Word's automatic numbers and bullets make lists, and a number the book cannot print is warned about. v18: a heading deeper than the chapters' level is a heading inside its chapter, no longer a chapter; adjacent headings of different levels are separate titles; a first chapter of short paragraphs is body. v17: a table row or cell inside a content control is read. v16: a line break in a heading or caption is a space; every picture of a group is read, once; the book's author and language are inputs, and an undeclared language comes from the manuscript, no longer always Greek. v15: the book's title is an input, no longer the CAS file name (a hash). v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
     inputs={"docx_path": "raw-docx/1", "title": "book-title/1",
             "author": "book-author/1", "language": "book-language/1"},
     outputs={"source": "raw-source/1"},
@@ -285,9 +285,11 @@ def ingest(ctx: StageCtx, docx_path: str | None = None, title: str | None = None
         return str(cas.put(data, media_type=MediaType(media_type)).hash)
 
     try:
+        lost_numbers: dict[str, int] = {}
         ast = docx_to_ast(source, title=title, author=author, language=language,
                           manuscript_id=ctx.build_id, store_media=store_media,
-                          ole_mathml=_ole_equations(source, Path(ctx.work_dir)))
+                          ole_mathml=_ole_equations(source, Path(ctx.work_dir)),
+                          lost_numbers=lost_numbers)
     except IngestError as e:
         raise StageError(
             kind=ErrorKind.BAD_INPUT,
@@ -309,12 +311,18 @@ def ingest(ctx: StageCtx, docx_path: str | None = None, title: str | None = None
             size=ref.size,
         )],
         metrics={"size_bytes": ref.size, "chapters": float(len(ast.get("body") or [])),
-                 **{f"{kind}_dropped": float(n) for kind, n in dropped.items()}},
-        warnings=[Diagnostic(
+                 **{f"{kind}_dropped": float(n) for kind, n in dropped.items()},
+                 "numbers_lost": float(sum(lost_numbers.values()))},
+        warnings=[*([Diagnostic(
+            code="list-numbers-lost", severity="warning",
+            human_message="Word's automatic numbers are not printed as Word shows them on "
+                          f"{lost_numbers['headings']} heading(s) and {lost_numbers['items']} list item(s).",
+            suggested_fix="Type the number into the heading or item if the book needs it.",
+        )] if any(lost_numbers.values()) else []), *([Diagnostic(
             code="drawings-dropped", severity="warning",
             human_message="Not in the book: " + ", ".join(
                 f"{n} {kind}" for kind, n in dropped.items() if n) +
                 ". Their text, if any, is kept; the drawing itself is not.",
             suggested_fix="Replace each diagram in Word with a picture (PNG or JPEG) of it.",
-        )] if any(dropped.values()) else [],
+        )] if any(dropped.values()) else [])],
     )

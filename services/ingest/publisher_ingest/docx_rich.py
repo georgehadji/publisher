@@ -33,6 +33,7 @@ from typing import Callable, Optional
 
 from lxml import etree
 
+from .numbering import fold_lists
 from .ole_math import is_ole_equation
 from .omml import UnsupportedMath, omml_text, to_mathml
 
@@ -273,6 +274,8 @@ class OleQueue:
         return self.items[self.taken - 1]
 
 
+# Each list paragraph's marker (`numbering.list_levels`), held the same way.
+LIST_LEVELS: contextvars.ContextVar[dict] = contextvars.ContextVar("list_levels", default={})
 OLE_QUEUE: contextvars.ContextVar[Optional[OleQueue]] = contextvars.ContextVar("ole_queue", default=None)
 
 
@@ -469,20 +472,21 @@ def blocks_of(
     sink: Optional[MediaSink],
 ) -> tuple[list[dict], list[str]]:
     """AST blocks for every paragraph and table in a cell or text box."""
-    blocks: list[dict] = []
+    blocks: list[tuple] = []
     sources: list[str] = []
     for el in block_children(container):
         if el.tag == f"{W}tbl":
             node, texts = table_block(el, part, footnotes=footnotes,
                                       footnote_refs=footnote_refs, sink=sink)
             if node is not None:
-                blocks.append(node)
+                blocks.append((None, [node]))
         else:
             nodes, texts = paragraph_blocks(el, part, footnotes=footnotes,
                                             footnote_refs=footnote_refs, sink=sink)
-            blocks.extend(nodes)
+            if nodes:
+                blocks.append((LIST_LEVELS.get().get(el), nodes))
         sources.extend(texts)
-    return blocks, sources
+    return fold_lists(blocks), sources
 
 
 def paragraph_blocks(

@@ -44,7 +44,7 @@ IDML_SCHEMA = "idml/1"
 @stage(
     name="idml",
     cache_salt=lambda inputs: profile_salt(inputs) + design_salt(inputs),
-    version=10,  # v10: the cache key includes the profile's content and the house design's; struck and underlined text kept. v9: a book with equations is refused (ICML has none). v8: the HTML carries MathML. v7: layout from rendering.design_plan (same chapter-title size, gutter, alignment and fonts as CSS/Typst; no IDML-local defaults). v6: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages). v5: keep span: a paragraph's last two words never split in print (no runts). v2: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).
+    version=11,  # v11: lists keep their numbers and bullets in InDesign. v10: the cache key includes the profile's content and the house design's; struck and underlined text kept. v9: a book with equations is refused (ICML has none). v8: the HTML carries MathML. v7: layout from rendering.design_plan (same chapter-title size, gutter, alignment and fonts as CSS/Typst; no IDML-local defaults). v6: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages). v5: keep span: a paragraph's last two words never split in print (no runts). v2: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).
                  # v3: link hrefs are percent-encoded (rendering._safe_href).
                  # v4: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped.
     inputs={

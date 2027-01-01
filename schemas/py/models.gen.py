@@ -498,9 +498,18 @@ class List_Attrs_ListType(str, Enum):
     UNORDERED = "unordered"
 
 
+class List_Attrs_NumberFormat(str, Enum):
+    DECIMAL = "decimal"
+    LOWER_ALPHA = "lower-alpha"
+    UPPER_ALPHA = "upper-alpha"
+    LOWER_ROMAN = "lower-roman"
+    UPPER_ROMAN = "upper-roman"
+
+
 class List_Attrs(BaseModel):
     listType: List_Attrs_ListType
     start: Optional[int] = Field(default=None)
+    numberFormat: Optional[List_Attrs_NumberFormat] = Field(default=None)
     tight: Optional[bool] = Field(default=None)
 
 

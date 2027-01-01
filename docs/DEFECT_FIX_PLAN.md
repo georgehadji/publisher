@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9 and H10 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9, H10 and H11 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -361,6 +361,23 @@ ingest.
    one list; a greater depth nests. A paragraph in a list is never a heading candidate.
 4. **Render.** `rendering.py` must write the `start` value, which it ignores today. Letters and Roman
    numerals need an optional `numberFormat` in `ast.schema.json`; commit the generated files with it.
+
+**As built.**
+
+- **Headings.** A list item is a heading in two cases only: it has a `Heading N` style, or it stands
+  alone at its level of its list. Books with numbered chapter titles and no styles look like the second.
+  The plan's "never a heading candidate" would have lost those chapters.
+- **Numbers.** An item's number is the one Word prints, so an interrupted list continues with `start`,
+  and an empty numbered line leaves its gap. `start` may now be 0, as in Word.
+- **The warning** is `list-numbers-lost`. It counts numbers on headings, which the book does not print,
+  and items whose marker is not a plain number ("1.1", "Article 1").
+- **weasyprint** ignores `start` and `type` on a list, so print also states them as CSS. The InDesign
+  story gets InDesign's own numbering, because pandoc puts it only in the names of styles.
+- **Deleting** the only paragraph of an item deletes the item.
+- **Not read:** lists inside footnotes and endnotes.
+- **Not verified:** Microsoft Word was not available, so the test manuscripts are written as Word's XML.
+  Whether Word shows Greek letters for a Greek list stored as `lowerLetter` must be checked; the book
+  prints Latin letters.
 
 **Tests:** the marker is not text, so the integrity gate must pass unchanged. Cover nesting, a list
 interrupted by a paragraph and continued, a list in a table cell, and a footnote in an item. Check

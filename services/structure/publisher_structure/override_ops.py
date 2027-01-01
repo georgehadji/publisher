@@ -637,6 +637,23 @@ def _end_with_notes(items: list, index: int) -> int:
     return end
 
 
+def _in_its_item(ast: dict, source_ref: str) -> dict:
+    """The document with a list item's only block marked by moving its sourceRef
+    up to the item, and to the list when that is its only item: deleting what an
+    item says deletes the item, not leaving an empty number behind."""
+    def walk(node):
+        if not isinstance(node, dict):
+            return node
+        out = {**node, **{key: [walk(child) for child in node[key]]
+                          for key in _CHILD_KEYS if isinstance(node.get(key), list)}}
+        if out.get("type") in ("list-item", "list"):
+            first = out["content"][0]
+            if _matches(first, source_ref) and _end_with_notes(out["content"], 0) == len(out["content"]):
+                return {**out, "sourceRef": first["sourceRef"]}
+        return out
+    return walk(ast)
+
+
 def _op_delete(ast: dict, op: OverrideOp) -> dict:
     """Removes the node. It used to be marked `_deleted` -- which no renderer
     reads, so a "deleted" paragraph still printed.
@@ -648,6 +665,8 @@ def _op_delete(ast: dict, op: OverrideOp) -> dict:
     if node.get("type") == "chapter":
         # Renumber first, while the chapter still marks where "after" begins.
         ast = _shift_chapter_numbers(ast, (node.get("attrs") or {}).get("id"), -1)
+
+    ast = _in_its_item(ast, op.sourceRef)
 
     def edit(holder: str, items: list, index: int) -> list:
         end = _end_with_notes(items, index)

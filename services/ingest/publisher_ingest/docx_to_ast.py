@@ -32,6 +32,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -42,7 +43,10 @@ from docx.text.paragraph import Paragraph
 from lxml import etree
 
 from .language import book_language, word_language
+from .numbering import ListLevel, fold_lists, list_levels
 from .docx_rich import (
+    LIST_LEVELS,
+    _hidden,
     EQUATION,
     W,
     _toggle_on,
@@ -204,6 +208,7 @@ class Block:
     nodes: tuple[dict, ...] = ()
     heading_confidence: float | None = None
     level: int | None = None        # N of a `Heading N` style, on a heading candidate
+    item: ListLevel | None = None   # its list marker; on a heading, the one that is lost
 
 
 def _fold(text: str) -> str:
@@ -316,7 +321,7 @@ def _is_page_boundary(p) -> bool:
 
 def read_blocks(
     path: str | Path, *, store_media: MediaSink | None = None,
-    ole_mathml: Sequence[str] | None = None,
+    ole_mathml: Sequence[str] | None = None, lost_numbers: dict[str, int] | None = None,
 ) -> tuple[list[Block], list[str]]:
     """Read a DOCX into ordered blocks, plus every source string it contained.
 
@@ -327,17 +332,79 @@ def read_blocks(
 
     `ole_mathml`, when given, is the MathML of the manuscript's OLE equations in
     document order (`ole_math`); without it they are reported, not converted.
+
+    `lost_numbers`, when given, receives how many of Word's automatic numbers the
+    book will not print: on `headings`, and on `items` whose marker is not a plain
+    number ("1.1").
     """
     queue = OleQueue(ole_mathml) if ole_mathml is not None else None
     token = OLE_QUEUE.set(queue)
     try:
-        return _read_blocks(path, store_media, queue)
+        document = docx.Document(str(path))
+        levels = _list_levels(document)
+        levels_token = LIST_LEVELS.set(levels)
+        try:
+            blocks, sources = _read_blocks(document, store_media, queue)
+        finally:
+            LIST_LEVELS.reset(levels_token)
     finally:
         OLE_QUEUE.reset(token)
+    blocks = _lists(blocks)
+    if lost_numbers is not None:
+        headings = [b.item for b in blocks if b.item]
+        lost_numbers["headings"] = sum(level.ordered for level in headings)
+        lost_numbers["items"] = (sum(not level.exact for p, level in levels.items() if _has_text(p))
+                                 - sum(not level.exact for level in headings))
+    return blocks, sources
 
 
-def _read_blocks(path, store_media, queue):
-    document = docx.Document(str(path))
+def _has_text(p) -> bool:
+    return any((t.text or "").strip() for t in p.iter(f"{W}t"))
+
+
+def _list_levels(document) -> dict:
+    """`numbering.list_levels` for a whole manuscript, leaving out paragraphs a
+    tracked change deleted: Word's final view does not number those."""
+    part = next((rel.target_part for rel in document.part.rels.values()
+                 if not rel.is_external and rel.reltype.endswith("/numbering")), None)
+    default = document.styles.default(WD_STYLE_TYPE.PARAGRAPH)
+    return list_levels(
+        (p for p in document.element.body.iter(f"{W}p") if not _hidden(p)
+         and (_has_text(p) or p.find(f"{W}pPr/{W}rPr/{W}del") is None)),
+        etree.fromstring(part.blob) if part is not None else None,
+        document.styles.element, default.style_id if default is not None else None)
+
+
+def _lists(blocks: list[Block]) -> list[Block]:
+    """Runs of adjacent list items as one block each, holding their `list` nodes.
+
+    A list item is not a heading, however it is written ("NATO" in capitals).
+    Two exceptions keep their reading: a `Heading N` style, and a heading that
+    stands alone at its level of its list, which is how a book with numbered chapter titles
+    and no styles looks.
+    """
+    def alone(i: int) -> bool:
+        return not any(0 <= j < len(blocks) and blocks[j].item
+                       and (blocks[j].item.list_id, blocks[j].item.depth)
+                       == (blocks[i].item.list_id, blocks[i].item.depth) for j in (i - 1, i + 1))
+
+    def is_item(i: int) -> bool:
+        block = blocks[i]
+        if block.item is None or block.nodes[0].get("type") == "heading":
+            return False
+        return not block.is_heading_candidate or not (block.style.startswith("Heading") or alone(i))
+
+    result: list[Block] = []
+    for listed, run in groupby(range(len(blocks)), key=is_item):
+        members = [blocks[i] for i in run]
+        if listed:
+            members = [Block(" ".join(b.text for b in members if b.text), members[0].style, False,
+                             tuple(fold_lists([(b.item, b.nodes) for b in members])))]
+        result.extend(members)
+    return result
+
+
+def _read_blocks(document, store_media, queue):
     part = document.part
     # Style names resolved once. `Paragraph.style` re-derives the default style
     # by scanning every style for each unstyled paragraph: 43 s of a 45 s ingest
@@ -406,7 +473,8 @@ def _read_blocks(path, store_media, queue):
             nodes = [{**nodes[0], "confidence": TITLE_LIKE_PARAGRAPH}]
         level = HEADING_STYLE.match(style) if is_heading else None
         blocks.append(Block(text, style, is_heading, tuple(nodes), confidence,
-                            int(level.group(1)) if level else None))
+                            int(level.group(1)) if level else None,
+                            None if toc_entry else LIST_LEVELS.get().get(item._p)))
 
     if queue is not None and queue.taken != len(queue.items):
         raise UnsupportedContent(f"{len(queue.items)} OLE equations were converted but the manuscript "
@@ -584,15 +652,26 @@ def _is_toc_marker(title: str) -> bool:
     return any(p.search(folded) for p in TOC_PATTERNS)
 
 
+def _unlisted(nodes: list[dict]) -> Iterator[dict]:
+    """`nodes` with each list as its items' own blocks: a contents page set as a
+    list is many short lines, not one long paragraph."""
+    for node in nodes:
+        if node.get("type") == "list":
+            for item in node["content"]:
+                yield from _unlisted(item["content"])
+        else:
+            yield node
+
+
 def _is_substantive(nodes: list[dict]) -> bool:
-    return any(len(_node_text(n)) >= SUBSTANTIVE_PARAGRAPH_CHARS for n in nodes)
+    return any(len(_node_text(n)) >= SUBSTANTIVE_PARAGRAPH_CHARS for n in _unlisted(nodes))
 
 
 def _is_body(title: str, nodes: list[dict]) -> bool:
     """Real prose: one long paragraph, or sentences that add up (DH36)."""
     if _is_substantive(nodes):
         return True
-    texts = [_node_text(n) for n in nodes]
+    texts = [_node_text(n) for n in _unlisted(nodes)]
     return (not _is_toc_marker(title)
             and sum(len(t) for t in texts if SENTENCE_END.search(t)) >= SUBSTANTIVE_SECTION_CHARS)
 
@@ -766,13 +845,14 @@ def docx_to_ast(
     manuscript_id: str | None = None,
     store_media: MediaSink | None = None,
     ole_mathml: Sequence[str] | None = None,
+    lost_numbers: dict[str, int] | None = None,
 ) -> dict:
     """Convert a DOCX manuscript into an `ast/1` document.
 
     `language` is the declared one; without it the manuscript decides
     (`language.book_language`), and the AST has none if that is not known.
 
-    `ole_mathml`: see `read_blocks`.
+    `ole_mathml`, `lost_numbers`: see `read_blocks`.
 
     `store_media` receives `(bytes, media_type, original_name)` for each
     embedded image and returns its sha256; the AST then references the image by
@@ -786,7 +866,8 @@ def docx_to_ast(
         raise IngestError(f"DOCX not found: {source}")
 
     try:
-        blocks, sources = read_blocks(source, store_media=store_media, ole_mathml=ole_mathml)
+        blocks, sources = read_blocks(source, store_media=store_media, ole_mathml=ole_mathml,
+                                      lost_numbers=lost_numbers)
     except (MediaNotStorable, UnsupportedContent) as e:
         raise IngestError(str(e)) from e
     except etree.XMLSyntaxError as e:

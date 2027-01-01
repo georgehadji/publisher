@@ -539,6 +539,30 @@ class EpubNotes(_EndnoteQueue):
         return f'{opening}<p>{_render_inline(node.get("content", []))}</p></aside>'
 
 
+# The schema's `numberFormat` -> HTML's `type`, which pandoc and reading systems read.
+LIST_TYPES = {"lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
+
+
+def _list_tags(attrs: dict, is_print: bool) -> tuple[str, str]:
+    """A list's tag name and its opening tag.
+
+    weasyprint ignores `start` and `type` (both are presentational hints, which
+    `paginate` leaves off), so print says the same again as CSS.
+    """
+    if attrs.get("listType") != "ordered":
+        return "ul", "<ul>"
+    start, number_format = attrs.get("start", 1), attrs.get("numberFormat", "decimal")
+    html, css = "", []
+    if number_format in LIST_TYPES:
+        html += f' type="{LIST_TYPES[number_format]}"'
+        css.append(f"list-style-type: {number_format}")
+    if start != 1:
+        html += f' start="{int(start)}"'
+        css.append(f"counter-reset: list-item {int(start) - 1}")
+    style = f' style="{"; ".join(css)}"' if css and is_print else ""
+    return "ol", f"<ol{html}{style}>"
+
+
 def _render_content(content: list, notes: "EpubNotes | PrintNotes | None" = None,
                     cap: int = KEEP_TAIL_CHARS) -> str:
     """Render AST block content to HTML.
@@ -659,9 +683,8 @@ def _render_content(content: list, notes: "EpubNotes | PrintNotes | None" = None
             parts.append(f'<div class="dialogue" data-speaker="{_escape_html(speaker)}">{inner}</div>')
 
         elif ntype == "list":
-            list_type = (node.get("attrs") or {}).get("listType", "unordered")
-            tag = "ol" if list_type == "ordered" else "ul"
-            parts.append(f'<{tag}>')
+            tag, open_tag = _list_tags(node.get("attrs") or {}, isinstance(notes, PrintNotes))
+            parts.append(open_tag)
             for item in node.get("content", []):
                 parts.append(f'<li>{_render_content(item.get("content", []), notes)}</li>')
             parts.append(f'</{tag}>')
@@ -1199,6 +1222,21 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         ".verse-line {",
         "  text-indent: -1em;",
         "  padding-left: 1em;",
+        "}",
+        "",
+    ])
+
+    # Lists. An item's marker is its indent; a nested list sits in its item.
+    lines.extend([
+        "ul, ol {",
+        "  margin: 0.5em 0;",
+        "  padding-left: 2em;",
+        "}",
+        "li ul, li ol {",
+        "  margin: 0;",
+        "}",
+        "li p {",
+        "  text-indent: 0;",
         "}",
         "",
     ])
