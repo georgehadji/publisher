@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1 and H2 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2 and H3 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -132,11 +132,11 @@ This is DH10 again for `templates/`, so it takes the same fix:
 ```python
 # templates/__init__.py
 def design_salt(inputs: dict) -> str:
-    """Empty when a design was supplied: its file is already hashed as an input."""
-    if inputs.get("designspec_path"):
-        return ""
-    return hashlib.sha256(json.dumps(house_designspec(), sort_keys=True).encode()).hexdigest()
+    return json.dumps(complete_designspec(None), sort_keys=True)
 ```
+
+It applies to a supplied design too, because `complete_designspec` fills what that design leaves out
+from the house design and the schema defaults.
 
 A stage that needs several salts joins them in its declaration. The executor stays unaware of
 profiles and templates, because `platform` must not import them. Extend

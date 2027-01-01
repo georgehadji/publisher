@@ -43,6 +43,7 @@ from publisher_prepress.fontvault import (FACE_CSS, FontLicenseViolation, font_f
                                           fonts_in_spec, fontset_hash, validate_font_use)
 from publisher_structure.rules import normalize_text
 
+from templates import design_salt
 from stages.media import MEDIA_REF
 from stages.rendering import MEDIA_EXTENSIONS, ast_to_epub_sections
 from stages.text_stream import ast_text, divergence, excerpt
@@ -146,8 +147,10 @@ def _epub_fonts(spec: dict) -> tuple[str, dict[str, Media], list[str]]:
 
 
 def _epub_font_salt(inputs: dict) -> str:
-    """Cache-key salt, as `paginate`'s: the bytes of the faces the EPUB may embed."""
-    return fontset_hash([f for f, _ in fonts_in_spec(_design(inputs.get("designspec_path")))])
+    """Cache-key salt, as `paginate`'s: the bytes of the faces the EPUB may embed,
+    and the house design that names them when none is supplied."""
+    fonts = fontset_hash([f for f, _ in fonts_in_spec(_design(inputs.get("designspec_path")))])
+    return fonts + design_salt(inputs)
 
 
 @stage(
@@ -159,7 +162,7 @@ def _epub_font_salt(inputs: dict) -> str:
     # v2: rendered by stages/rendering.py (what the print gate verifies) instead
     # of the writer's own lossy walk, with figures, linked footnotes, all
     # front/back matter, and a text-integrity check on the stored package.
-    version=7,  # v7: numbered equations carry their number (rendering.py, epub CSS).
+    version=8,  # v8: struck and underlined text kept; the cache key includes the house design's content. v7: numbered equations carry their number (rendering.py, epub CSS).
     inputs={"doc_path": "doc-effective/1", "designspec_path": "designspec/1"},
     outputs={"epub": "epub/1"},
     # `doc_path` is NOT root: it comes from `resolve`, so an EPUB can only be
@@ -250,7 +253,7 @@ def epub(ctx: StageCtx, doc_path: str | None = None,
     name="onix",
     # v4, v3, v2: no change to its output; its module changed (the epub stage), and
     # the version lint bumps every stage in a touched module.
-    version=7,  # v7: no change to its output; its module changed (numbered equations).
+    version=8,  # v8: no change to its output; its module changed. v7: no change to its output; its module changed (numbered equations).
     inputs={"doc_path": "doc-effective/1"},
     outputs={"onix": "onix/1"},
     terminal=True,
