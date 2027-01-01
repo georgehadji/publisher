@@ -83,6 +83,7 @@ from publisher_orchestration import discover_queues, ORCHESTRATOR_TASK_QUEUE
 from publisher_orchestration.temporal_runtime import (
     STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityOutput, run_workers)
 from temporalio.client import Client
+from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError
 
 # Same env-parsed flag worker.py's own module scope reads -- both entry
@@ -120,7 +121,7 @@ def _stage_failure(exc: BaseException) -> dict | None:
     return None
 
 
-def _record_outputs(conn, build_id: str, tenant_id: str, registry, order: list[str], results: dict,
+def _record_outputs(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], results: dict,
                     recorded: set[str] | None = None) -> None:
     """Record each finished stage not yet in `recorded` (and add it there)."""
     recorded = set() if recorded is None else recorded
@@ -130,36 +131,40 @@ def _record_outputs(conn, build_id: str, tenant_id: str, registry, order: list[s
             continue
         recorded.add(stage_name)
         decl = registry.get(stage_name)
-        worker._record_stage(
-            conn, build_id, tenant_id, stage_name, decl.version,
-            "completed", output.cache_hit, 0, output.metrics,
-            [Diagnostic.from_dict(w) for w in output.warnings],
-        )
-        for art in output.artifacts:
-            worker._record_artifact(
-                conn, build_id, tenant_id, art["kind"],
-                decl.outputs.get(art["kind"], ""), art["hash"],
-                art["media_type"], art["size"],
+        with conn:
+            worker._renew_lease(conn, lease)
+            worker._record_stage(
+                conn, lease.build_id, tenant_id, stage_name, decl.version,
+                "completed", output.cache_hit, 0, output.metrics,
+                [Diagnostic.from_dict(w) for w in output.warnings],
             )
+            for art in output.artifacts:
+                worker._record_artifact(
+                    conn, lease.build_id, tenant_id, art["kind"],
+                    decl.outputs.get(art["kind"], ""), art["hash"],
+                    art["media_type"], art["size"],
+                )
 
 
-def _record_failure(conn, build_id: str, tenant_id: str, registry, order: list[str], failure: dict,
+def _record_failure(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], failure: dict,
                     recorded: set[str] | None = None) -> None:
-    _record_outputs(conn, build_id, tenant_id, registry, order,
+    _record_outputs(conn, lease, tenant_id, registry, order,
                     {k: StageActivityOutput(**v) for k, v in failure["completed"].items()}, recorded)
     decl = registry.get(failure["stage"])
-    worker._record_stage(
-        conn, build_id, tenant_id, failure["stage"], decl.version, "failed", False, 0,
-        {"error_kind": failure["kind"], "error": failure["message"]},
-        [Diagnostic.from_dict(d) for d in failure["diagnostics"]],
-    )
-    for art in failure["artifacts"]:
-        worker._record_artifact(conn, build_id, tenant_id, art["kind"],
-                                decl.outputs.get(art["kind"], ""), art["hash"],
-                                art["media_type"], art["size"])
+    with conn:
+        worker._renew_lease(conn, lease)
+        worker._record_stage(
+            conn, lease.build_id, tenant_id, failure["stage"], decl.version, "failed", False, 0,
+            {"error_kind": failure["kind"], "error": failure["message"]},
+            [Diagnostic.from_dict(d) for d in failure["diagnostics"]],
+        )
+        for art in failure["artifacts"]:
+            worker._record_artifact(conn, lease.build_id, tenant_id, art["kind"],
+                                    decl.outputs.get(art["kind"], ""), art["hash"],
+                                    art["media_type"], art["size"])
 
 
-async def _record_progress(conn, build_id: str, tenant_id: str, registry, order: list[str], handle,
+async def _record_progress(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], handle,
                            recorded: set[str]) -> None:
     """Record the stages the running workflow has finished since the last look,
     so the SSE feed and GET /v1/builds/:id follow the build. Best effort: a
@@ -170,11 +175,14 @@ async def _record_progress(conn, build_id: str, tenant_id: str, registry, order:
     except Exception as e:
         worker._log_info("progress query failed", error=f"{type(e).__name__}: {e}")
         return
-    _record_outputs(conn, build_id, tenant_id, registry, order, done, recorded)
+    _record_outputs(conn, lease, tenant_id, registry, order, done, recorded)
 
 
 async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
+    """Raises worker.LeaseLost once another worker has claimed the build. The
+    workflow is left running: its new owner attaches to it."""
     build_id = build["id"]
+    lease = worker.Lease(build_id, build["attempt"])
     tenant_id = build["tenant_id"]
     worker._CURRENT_BUILD.clear()
     worker._CURRENT_BUILD["build_id"] = build_id
@@ -185,7 +193,7 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     try:
         initial_inputs = worker._initial_inputs_for(conn, build, registry)
     except StageError as e:
-        worker._fail(conn, build_id, e.kind.value, e.message)
+        worker._fail(conn, lease, e.kind.value, e.message)
         return
 
     execution_plan = plan(registry, initial_inputs)
@@ -193,7 +201,7 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     # ever starting a workflow is strictly cheaper and just as correct.
     if "package" not in execution_plan.order:
         worker._fail(
-            conn, build_id, ErrorKind.ENGINE_BUG.value,
+            conn, lease, ErrorKind.ENGINE_BUG.value,
             f"terminal stage 'package' did not appear in the execution plan "
             f"({len(execution_plan.order)} stages planned) -- refusing to "
             "run without a preflight verdict and package report",
@@ -215,6 +223,8 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     handle = await client.start_workflow(
         BuildWorkflow.run, wf_input,
         id=f"build-{build_id}", task_queue=ORCHESTRATOR_TASK_QUEUE,
+        # A build reclaimed after this process restarted may still be running.
+        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
     )
 
     recorded: set[str] = set()
@@ -228,33 +238,30 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
                 break
             except asyncio.TimeoutError:
                 if time.monotonic() - last_renewal >= worker.LEASE_RENEW_S:
-                    worker._renew_lease(conn, build_id)
+                    with conn:
+                        worker._renew_lease(conn, lease)
                     last_renewal = time.monotonic()
-                await _record_progress(conn, build_id, tenant_id, registry, execution_plan.order,
+                await _record_progress(conn, lease, tenant_id, registry, execution_plan.order,
                                        handle, recorded)
+    except worker.LeaseLost:
+        raise
     except Exception as e:
         failure = _stage_failure(e)
         if failure is None:
-            worker._fail(conn, build_id, worker.INTERNAL, f"{type(e).__name__}: {e}")
+            worker._fail(conn, lease, worker.INTERNAL, f"{type(e).__name__}: {e}")
             worker._log_info("build failed via temporal workflow", error=str(e))
             return
         # A stage refused or failed: record what the Postgres path does -- the
         # stages that finished, a failed row for this one with its diagnostics,
         # and a gate's verdict (preflight's report) -- then the build's own kind.
-        _record_failure(conn, build_id, tenant_id, registry, execution_plan.order, failure, recorded)
-        worker._fail(conn, build_id, failure["kind"], failure["message"])
+        _record_failure(conn, lease, tenant_id, registry, execution_plan.order, failure, recorded)
+        worker._fail(conn, lease, failure["kind"], failure["message"])
         worker._log_info("build failed", error_kind=failure["kind"], error=failure["message"])
         return
 
-    _record_outputs(conn, build_id, tenant_id, registry, execution_plan.order, results, recorded)
+    _record_outputs(conn, lease, tenant_id, registry, execution_plan.order, results, recorded)
 
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE builds SET status = 'completed', completed_at = now() WHERE id = %s",
-            (build_id,),
-        )
-        worker._notify(conn, build_id, {"status": "completed"})
-        conn.commit()
+    worker._complete(conn, lease)
     worker._log_info("build completed via temporal", stages=len(results))
 
 
@@ -280,11 +287,13 @@ async def _claim_loop(client: Client) -> int:
                     cur.execute("SELECT set_config('app.tenant_id', %s, false)", (build["tenant_id"],))
                 conn.commit()
                 await _run_build_via_temporal(conn, build, client)
-                worker._CURRENT_BUILD.clear()
                 continue
-        except psycopg2.OperationalError as e:
+        except worker.LeaseLost as e:
+            worker._log_info("another worker took over the build, leaving it", lease=str(e))
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
             worker._log_info("lost the database mid-poll, reconnecting", error=str(e))
         finally:
+            worker._CURRENT_BUILD.clear()
             conn.close()
         if worker._stop_requested:
             worker._log_info("SIGTERM received after build -- exiting cleanly")

@@ -72,6 +72,8 @@ class _Conn:
         conn = self
 
         class _Cur:
+            rowcount = 1   # the lease is ours
+
             def __enter__(self):
                 return self
 
@@ -85,6 +87,12 @@ class _Conn:
 
     def commit(self):
         pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
     def close(self):
         self.closed = True
@@ -108,9 +116,9 @@ def test_lease_is_renewed_on_its_own_connection_until_stopped(monkeypatch):
     monkeypatch.setattr(worker, "_dsn", lambda: "dsn")
     monkeypatch.setattr(worker.psycopg2, "connect", connect)
     stop = threading.Event()
-    beat = threading.Thread(target=worker._keep_lease, args=("b1", "t1", stop))
+    beat = threading.Thread(target=worker._keep_lease, args=(worker.Lease("b1", 1), "t1", stop))
     beat.start()
-    while log.count("UPDATE") < 3:
+    while beat.is_alive() and log.count("UPDATE") < 3:
         stop.wait(0.01)
     stop.set()
     beat.join(timeout=5)

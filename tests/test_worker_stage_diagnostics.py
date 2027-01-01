@@ -18,6 +18,8 @@ WARNING = Diagnostic(code="override-op-inapplicable", severity="warning",
 
 
 class _Cursor:
+    rowcount = 1   # the lease is ours
+
     def __init__(self, conn):
         self._conn = conn
 
@@ -38,8 +40,11 @@ class _Conn:
     def cursor(self, **_kwargs):
         return _Cursor(self)
 
-    def commit(self):
-        pass
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
 
 
 def _stored_diagnostics(conn):

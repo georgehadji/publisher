@@ -85,6 +85,7 @@ def _harness(manuscript: str | None, profile: str, designspec: str | None):
         "epub": {"designspec_path": designspec},
         finish_stage: {"profile_name": profile},
         "preflight": {"profile_name": profile},
+        "idml": {"profile_name": profile},   # only registered with PUBLISHER_EMIT_IDML
     }
     return executor, initial_inputs
 
