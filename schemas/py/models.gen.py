@@ -1895,7 +1895,6 @@ class BuildManifest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     schema_: BuildManifest_Schema = Field(..., alias="schema")
-    buildId: str
     tenantId: Optional[str] = Field(default=None)
     titleId: Optional[str] = Field(default=None)
     documentId: Optional[str] = Field(default=None)
@@ -1914,13 +1913,6 @@ class BuildManifest(BaseModel):
     startedAt: Optional[datetime] = Field(default=None)
     completedAt: Optional[datetime] = Field(default=None)
     version: Optional[int] = Field(default=None)
-
-    @field_validator("buildId")
-    @classmethod
-    def _validate_buildId(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and not re.match("^bld-[a-zA-Z0-9_-]+$", v):
-            raise ValueError("buildId does not match required pattern")
-        return v
 
 
 class ClassificationResult_Schema(str, Enum):

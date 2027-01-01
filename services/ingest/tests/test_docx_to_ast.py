@@ -650,3 +650,42 @@ def test_front_and_back_matter_sections_are_addressable(tmp_path):
     after = docx_to_ast(_write(tmp_path / "edited", edited))
     assert [s["sourceRef"] for s in after["frontMatter"] + after["backMatter"]] == \
         [s["sourceRef"] for s in sections]
+
+
+def test_a_line_break_in_a_heading_is_a_space(tmp_path):
+    """Shift+Enter in a title glued its words: "CHAPTER ONETHE SEA"."""
+    import docx
+
+    document = docx.Document()
+    document.add_heading("CHAPTER ONE", 1).add_run().add_break()
+    document.paragraphs[0].add_run("THE SEA")
+    document.add_paragraph("The morning was cold and the harbour lay still. " * 10)
+    path = tmp_path / "book.docx"
+    document.save(path)
+    assert [c["attrs"]["title"] for c in docx_to_ast(path)["body"]] == ["CHAPTER ONE THE SEA"]
+
+
+def test_every_picture_of_a_run_is_read_once(tmp_path):
+    import io
+
+    import docx
+    from PIL import Image
+
+    def png(shade):
+        out = io.BytesIO()
+        Image.new("RGB", (8, 8), (shade, 0, 0)).save(out, "PNG")
+        out.seek(0)
+        return out
+
+    document = docx.Document()
+    document.add_heading("ONE", 1)
+    document.add_paragraph("The morning was cold and the harbour lay still. " * 10)
+    run = document.add_paragraph().add_run()
+    run.add_picture(png(10))
+    run.add_picture(png(200))
+    path = tmp_path / "book.docx"
+    document.save(path)
+    seen = []
+    ast = docx_to_ast(path, store_media=lambda data, *_: seen.append(data) or f"{len(seen):064x}")
+    figures = [n for n in ast["body"][0]["content"] if n["type"] == "figure"]
+    assert len(figures) == 2 and len(set(seen)) == 2

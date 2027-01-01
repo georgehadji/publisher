@@ -9,7 +9,7 @@ version hasn't changed.
 Usage: python tools/lint_stage_versions.py [--base <git-ref>]
 """
 
-import re
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -25,11 +25,19 @@ def get_stage_versions(file_path: Path) -> list[tuple[str, int]]:
     # Explicit UTF-8: the default locale codec (cp1253 on this dev box) raises
     # UnicodeDecodeError on the em-dashes that appear throughout these sources.
     text = file_path.read_text(encoding="utf-8")
-    pattern = re.compile(
-        r'@stage\s*\([^)]*?name\s*=\s*"([^"]+)"[^)]*?version\s*=\s*(\d+)',
-        re.DOTALL,
-    )
-    return [(m.group(1), int(m.group(2))) for m in pattern.finditer(text)]
+    return parse_stage_versions(text)
+
+
+def parse_stage_versions(text: str) -> list[tuple[str, int]]:
+    """Read with `ast`, not a regex: a `)` in a comment between `name=` and
+    `version=` hid five stages from the regex that used to do this."""
+    found = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "stage":
+            args = {k.arg: k.value.value for k in node.keywords if isinstance(k.value, ast.Constant)}
+            if "name" in args and "version" in args:
+                found.append((args["name"], args["version"]))
+    return found
 
 
 def get_changed_stage_files(base_ref: str = "HEAD~1") -> list[Path]:
@@ -95,14 +103,7 @@ def main():
             # File did not exist at the base revision — nothing to compare, not a violation.
             continue
 
-        old_pattern = re.compile(
-            r'@stage\s*\([^)]*?name\s*=\s*"([^"]+)"[^)]*?version\s*=\s*(\d+)',
-            re.DOTALL,
-        )
-        old_parsed = {
-            m.group(1): int(m.group(2))
-            for m in old_pattern.finditer(result.stdout)
-        }
+        old_parsed = dict(parse_stage_versions(result.stdout))
 
         for name, new_ver in versions:
             old_ver = old_parsed.get(name)

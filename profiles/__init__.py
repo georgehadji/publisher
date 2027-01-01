@@ -77,6 +77,12 @@ def resolve_profile(name: Optional[str] = None) -> dict:
     return profile
 
 
+def profile_salt(inputs: dict) -> str:
+    """`cache_salt` of a stage that takes `profile_name`: the profile's content.
+    The name alone would keep serving results built from the values before an edit."""
+    return json.dumps(resolve_profile(inputs.get("profile_name")), sort_keys=True)
+
+
 def get_default_profile() -> dict:
     """The profile used when a build names none."""
     return resolve_profile(None)

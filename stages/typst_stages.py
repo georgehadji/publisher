@@ -52,8 +52,8 @@ from publisher_stages import (
 from publisher_cas import ContentAddressedStore, CasConfig, MediaType
 from publisher_prepress.fontvault import (FontLicenseViolation, font_files, fontset_hash,
                                           locate_font, validate_spec_fonts)
-from profiles import resolve_profile
-from templates import complete_designspec, house_designspec
+from profiles import profile_salt, resolve_profile
+from templates import complete_designspec, design_salt, house_designspec
 # The fallbacks for the page-furniture blocks, shared with the CSS emitter so
 # both engines cannot drift apart on what a running head is. Moved to
 # stages/rendering.py in E1.3 along with emit_css itself.
@@ -162,15 +162,32 @@ def _emit_typst(designspec: dict, bleed_mm: float = 0.0) -> str:
         "",
     ]
 
+    lines += [
+        "// A page no section covers: a recto start leaves it empty, so it gets no",
+        "// head or folio. Sections are bracketed by _build_main_typ's marks.",
+        "#let section-starts() = query(selector(heading.where(level: 1)).or(<pubhead>))",
+        "#let blank-page() = {",
+        "  let p = here().page()",
+        "  let starts = section-starts().map(m => m.location().page()).filter(s => s <= p)",
+        "  let ends = query(<pubend>).map(m => m.location().page())",
+        "  let end = if starts.len() > 0 { ends.find(e => e >= starts.last()) }",
+        "  end != none and end < p",
+        "}",
+        "",
+    ]
+
     heads = running_heads_plan(spec)
     if heads:
         head_args, head_wrap = _furniture_typst(running_heads, body_size)
         # What each source prints: the chapter's title is the last level-1
-        # heading at or before this page; title and author come from
+        # heading, or back-matter title (<pubhead>), on or before this page;
+        # title and author come from
         # `#set document(...)`, which paginate-typst writes from the AST.
         shows = {
-            "chapter-title": ("{ let h = query(heading.where(level: 1).before(here())); "
-                              "if h.len() > 0 { h.last().body } }"),
+            "chapter-title": ("{ let h = section-starts().filter(h => "
+                              "h.location().page() <= here().page()); "
+                              "if h.len() > 0 { let l = h.last(); "
+                              "if l.func() == metadata { l.value } else { l.body } } }"),
             "book-title": "document.title",
             "author": "document.author.join(\", \")",
         }
@@ -185,6 +202,7 @@ def _emit_typst(designspec: dict, bleed_mm: float = 0.0) -> str:
         lines += [
             "// Running heads: recto on odd pages, verso on even ones.",
             "#set page(header: context {",
+            "  if blank-page() { return }",
             *(["  let openings = query(heading.where(level: 1))"
                ".map(h => h.location().page())",
                "  if here().page() in openings { return }"]
@@ -203,6 +221,7 @@ def _emit_typst(designspec: dict, bleed_mm: float = 0.0) -> str:
             "// Folio. An explicit footer rather than page(numbering:) so the",
             "// DesignSpec's size, weight and tracking actually apply to it.",
             "#set page(footer: context {",
+            "  if blank-page() { return }",
             *(["  let openings = query(heading.where(level: 1))"
                ".map(h => h.location().page())",
                "  if here().page() in openings { return }"]
@@ -269,7 +288,8 @@ def _furniture_typst(block: dict, body_size: float) -> tuple[str, str]:
 
 @stage(
     name="design-compile-typst",
-    version=17,   # v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    cache_salt=lambda inputs: profile_salt(inputs) + design_salt(inputs),
+    version=18,  # v18: the cache key includes the profile's content and the house design's. v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v13: module-level bump (`tight` tracks -0.015em). v12: module-level bump (a paragraph's `fit` sets its tracking (K2)). v11: module-level bump (paginate-typst v11). v10: the completed DesignSpec (see design-compile v11); document title/author/lang from the AST. v9: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: none to its output; paginate-typst's rendering changed in this module.
@@ -451,6 +471,7 @@ def _mark(fields: str) -> str:
 FOOTNOTE_FILTER_LUA = "local FIT = {" + ", ".join(
     f'["fit-{name}"] = "{em:g}em"' for name, em in FIT_TRACKING.items()) + "}\n" + """
 function Span(el)
+  if el.classes:includes("small-caps") then return pandoc.SmallCaps(el.content) end
   for _, class in ipairs(el.classes) do
     local tracking = FIT[class]
     if tracking then
@@ -474,6 +495,7 @@ end
 -- An endnote (W9): the CSS path draws its number from data-n; here it is
 -- written in, as Typst has no generated content.
 function Div(el)
+  if el.classes:includes("page-break") then return pandoc.RawBlock("typst", "#pagebreak(weak: true)") end
   if el.classes:includes("equation") and el.classes:includes("numbered") then
     -- A numbered equation (rendering.py): the number sits at the right margin
     -- while the equation keeps its centre; Typst has no generated content.
@@ -559,7 +581,7 @@ def _build_main_typ(doc: dict, styles: str, chapters: list[dict],
                     pandoc: str, filter_path: Path | None = None) -> str:
     """Assemble the Typst document: preamble, front matter, chapters, back
     matter -- with pandoc converting each HTML fragment into Typst markup."""
-    from stages.rendering import PrintNotes, _render_content
+    from stages.rendering import PrintNotes, _render_content, matter_head
 
     filter_args = ["--lua-filter", str(filter_path)] if filter_path else []
     # One numbering through the book, as the CSS path has; each section's
@@ -587,21 +609,26 @@ def _build_main_typ(doc: dict, styles: str, chapters: list[dict],
                 + (f", region: {_typ_str(region)}" if region else "") + ")"] if lang else []),
              styles, ""]
 
+    # Each on its own recto, as emit_css sets `.front-matter, .back-matter`.
+    recto = '#pagebreak(to: "odd", weak: true)'
+    end = "#metadata(none)<pubend>"
     for item in doc.get("frontMatter") or []:
-        parts.append(to_typst(item.get("content") or []))
+        parts += [recto, '#metadata("")<pubhead>', to_typst(item.get("content") or []), end]
 
     for chapter in chapters:
-        parts.append(f"#heading(level: 1)[{_typ_str(chapter['title'])}]")
+        # The title as a string argument: inside `[...]` it would be markup.
+        parts.append(f"#heading(level: 1, {_typ_str(chapter['title'])})")
         # After the heading, so `here().page()` reports the page the chapter
         # opening actually landed on (the heading's show rule breaks pages).
         parts.append(_mark(
             f'kind: "chapter", id: {_typ_str(chapter["chapterId"])}, '
             f'page: here().page()'
         ))
-        parts.append(to_typst(chapter["content"]))
+        parts += [to_typst(chapter["content"]), end]
 
     for item in doc.get("backMatter") or []:
-        parts.append(to_typst(item.get("content") or []))
+        parts += [recto, f"#metadata({_typ_str(matter_head(item))})<pubhead>",
+                  to_typst(item.get("content") or []), end]
 
     # Last element in the document: the page it lands on IS the page count.
     # Read that way rather than via `counter(page).final()`, whose spelling has
@@ -714,7 +741,7 @@ def _pin_fonts(styles: str, dest: Path) -> list[str]:
 
 @stage(
     name="paginate-typst",
-    version=17,   # v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
+    version=18,  # v18: blank pages carry no head or folio; back matter's head is its own title; chapter titles are strings, not markup; front and back matter start on a recto; small caps, page breaks, struck and underlined text kept. v17: an equation is followed by its text as a hidden run (the PDF text layer). v16: the cache key includes the pandoc and typst versions (toolchain_versions). v15: equations set in MATH_FONT, typst's own math face. v14: equations reach pandoc as MathML (Typst math). v13: `tight` tracks -0.015em, was -0.01em. v12: a paragraph's `fit` sets its tracking: the Lua filter maps its span to #text(tracking:) (K2). v11: typst sees only the vault's files for the faces it names (--font-path, --ignore-system-fonts), and the cache key includes their bytes. v10: module-level bump (design-compile-typst v10). v9: module-level bump (black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black.) v8: module-level bump (notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).) v7: module-level bump (keep span: a paragraph's last two words never split in print (no runts).) v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped; the Lua filter folds split notes back into one.
                  # v5: figures reach the renderer without alpha (stages/media.py opaque).
                  # v3: default face GFS Didot (was EB Garamond, installed nowhere).
                  # v4: link hrefs are percent-encoded (rendering._safe_href).

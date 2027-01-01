@@ -13,9 +13,9 @@ from publisher_stages import (stage, StageCtx, StageResult, StageError, ErrorKin
                               ArtifactRef as StageArtifactRef)
 from publisher_cas import ContentAddressedStore, CasConfig, MediaType
 from publisher_prepress.fontvault import FontLicenseViolation, validate_spec_fonts
-from profiles import resolve_profile
+from profiles import profile_salt, resolve_profile
 
-from templates import complete_designspec, house_designspec
+from templates import complete_designspec, design_salt, house_designspec
 
 # E1.3: emit_css moved to stages/rendering.py -- it is a public shared module
 # now, not a private cross-sibling import (paginate_stage.py's CSS fallback
@@ -26,6 +26,7 @@ from stages.rendering import emit_css
 
 @stage(
     name="design-compile",
+    cache_salt=lambda inputs: profile_salt(inputs) + design_salt(inputs),
     # v2: page geometry now comes from the vendor profile, and the emitted
     # @page box carries the profile's bleed. Every v1 stylesheet was laid out at
     # exactly trim, so none may be replayed for a profile that requires bleed.
@@ -36,7 +37,7 @@ from stages.rendering import emit_css
     # silently ignored, so no chapter or front-matter section started on a recto.
     # v5: the built-in spec is set in GFS Didot. EB Garamond was never installed
     # anywhere, so every v4 render was in a substitute face.
-    version=17,  # v17: a numbered equation's number is drawn by CSS from data-n (equation numbers). v16: div.equation centred, kept whole (equations P4). v15: the drop cap styles .drop-cap, not p.chapter-opening::first-letter (rendering.DROP_CAP). v14: `tight` tracks -0.015em, was -0.01em. v13: the stylesheet tracks a paragraph by its `fit` (K2). v12: the stylesheet sets endnotes at a chapter's end (W9). v11: the completed DesignSpec (templates.complete_designspec) -- justification with hyphens, indent, gutter, recto/verso heads by source, chapter title body x scaleRatio^3; profile from profiles.resolve_profile. v10: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v9: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
+    version=18,  # v18: margins mirror and running heads print (:right/:left, not :recto/:verso); only a chapter's first page and a blank page drop their head and folio; back matter's head is its own title; .page-break breaks; the cache key includes the profile's content and the house design's. v17: a numbered equation's number is drawn by CSS from data-n (equation numbers). v16: div.equation centred, kept whole (equations P4). v15: the drop cap styles .drop-cap, not p.chapter-opening::first-letter (rendering.DROP_CAP). v14: `tight` tracks -0.015em, was -0.01em. v13: the stylesheet tracks a paragraph by its `fit` (K2). v12: the stylesheet sets endnotes at a chapter's end (W9). v11: the completed DesignSpec (templates.complete_designspec) -- justification with hyphens, indent, gutter, recto/verso heads by source, chapter title body x scaleRatio^3; profile from profiles.resolve_profile. v10: black and grey text print on K alone (rendering.black_plate), not as RGB the press conversion makes rich black. v9: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages).
                  # v8: .keep { white-space: nowrap } (keep span: a paragraph's last two words never split in print (no runts).) v7: footnote-policy keeps each note on its call's page (weasyprint 70).
                  # v6: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped.
     inputs={"designspec_path": "designspec/1", "profile_name": "profile/1"},
