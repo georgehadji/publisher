@@ -129,6 +129,10 @@ def _render_inline(content: list) -> str:
                     text = f"<sub>{text}</sub>"
                 elif mtype == "code":
                     text = f"<code>{text}</code>"
+                elif mtype == "strikethrough":
+                    text = f"<s>{text}</s>"
+                elif mtype == "underline":
+                    text = f"<u>{text}</u>"
                 elif mtype == "link":
                     href = (mark.get("attrs") or {}).get("href", "")
                     text = f'<a href="{_escape_html(_safe_href(href))}">{text}</a>'
@@ -535,6 +539,30 @@ class EpubNotes(_EndnoteQueue):
         return f'{opening}<p>{_render_inline(node.get("content", []))}</p></aside>'
 
 
+# The schema's `numberFormat` -> HTML's `type`, which pandoc and reading systems read.
+LIST_TYPES = {"lower-alpha": "a", "upper-alpha": "A", "lower-roman": "i", "upper-roman": "I"}
+
+
+def _list_tags(attrs: dict, is_print: bool) -> tuple[str, str]:
+    """A list's tag name and its opening tag.
+
+    weasyprint ignores `start` and `type` (both are presentational hints, which
+    `paginate` leaves off), so print says the same again as CSS.
+    """
+    if attrs.get("listType") != "ordered":
+        return "ul", "<ul>"
+    start, number_format = attrs.get("start", 1), attrs.get("numberFormat", "decimal")
+    html, css = "", []
+    if number_format in LIST_TYPES:
+        html += f' type="{LIST_TYPES[number_format]}"'
+        css.append(f"list-style-type: {number_format}")
+    if start != 1:
+        html += f' start="{int(start)}"'
+        css.append(f"counter-reset: list-item {int(start) - 1}")
+    style = f' style="{"; ".join(css)}"' if css and is_print else ""
+    return "ol", f"<ol{html}{style}>"
+
+
 def _render_content(content: list, notes: "EpubNotes | PrintNotes | None" = None,
                     cap: int = KEEP_TAIL_CHARS) -> str:
     """Render AST block content to HTML.
@@ -655,9 +683,8 @@ def _render_content(content: list, notes: "EpubNotes | PrintNotes | None" = None
             parts.append(f'<div class="dialogue" data-speaker="{_escape_html(speaker)}">{inner}</div>')
 
         elif ntype == "list":
-            list_type = (node.get("attrs") or {}).get("listType", "unordered")
-            tag = "ol" if list_type == "ordered" else "ul"
-            parts.append(f'<{tag}>')
+            tag, open_tag = _list_tags(node.get("attrs") or {}, isinstance(notes, PrintNotes))
+            parts.append(open_tag)
             for item in node.get("content", []):
                 parts.append(f'<li>{_render_content(item.get("content", []), notes)}</li>')
             parts.append(f'</{tag}>')
@@ -753,7 +780,8 @@ def ast_to_html(ast: dict) -> str:
     # Process back matter
     back_matter = ast.get("backMatter") or []
     for item in back_matter:
-        parts.append(f'<div class="back-matter {item.get("type", "unknown")}">')
+        parts.append(f'<div class="back-matter {item.get("type", "unknown")}" '
+                     f'data-head="{_escape_html(matter_head(item))}">')
         parts.append(_render_content(item.get("content", []), notes))
         parts.append(notes.endnotes())
         parts.append("</div>")
@@ -853,6 +881,22 @@ def inside_margin_mm(spec: dict) -> float:
     return spec["margins"]["inside"] + spec["margins"]["gutter"]
 
 
+# A longer first line is prose, not a title, and would not fit a head.
+MATTER_HEAD_MAX_CHARS = 80
+
+
+def matter_head(section: dict) -> str:
+    """What the chapter-title head shows over a back-matter section: its own
+    title, which ingest keeps as the first block. Empty when that is no title;
+    without this the head still named the last chapter."""
+    first = (section.get("content") or [{}])[0]
+    if first.get("type") not in ("heading", "paragraph"):
+        return ""
+    text = "".join(n.get("text", " ") for n in first.get("content") or []
+                   if n.get("type") in ("text", "hardBreak")).strip()
+    return text if len(text) <= MATTER_HEAD_MAX_CHARS else ""
+
+
 def running_heads_plan(spec: dict) -> dict | None:
     """{"recto": what, "verso": what} (a HEAD_SOURCES value, or None for a side
     left blank), or None when neither side has a head."""
@@ -940,6 +984,13 @@ def _furniture_css(block: dict, body_size: float, family: str) -> list[str]:
 BREAK_BEFORE = {"recto": "recto", "verso": "verso", "any": "page"}
 
 
+PAGE_SIDE = {"recto": "right", "verso": "left"}
+
+# The first page of each chapter. `page: chapter` names every page the chapter
+# covers, so a bare `@page chapter` rule would strip furniture from all of them.
+CHAPTER_OPENING_PAGE = "@page :nth(1 of chapter)"
+
+
 def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
     """Emit CSS @page rules and typographic styles from a DesignSpec.
 
@@ -997,8 +1048,10 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         f"  margin-right: {outside:g}mm;",
         "}",
         "",
-        f"@page :recto {{ margin-left: {inside:g}mm; margin-right: {outside:g}mm; }}",
-        f"@page :verso {{ margin-left: {outside:g}mm; margin-right: {inside:g}mm; }}",
+        # CSS names the sides :right and :left; weasyprint drops a rule it cannot
+        # read (`:recto`) whole, with only a log line.
+        f"@page :right {{ margin-left: {inside:g}mm; margin-right: {outside:g}mm; }}",
+        f"@page :left {{ margin-left: {outside:g}mm; margin-right: {inside:g}mm; }}",
         "",
         # The strings a running head can show (HEAD_SOURCES). The book's title and
         # author ride on <body> as attributes (ast_to_html), so they add no text.
@@ -1016,7 +1069,7 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
             box = f"top-{head_side(running_heads['style'], side == 'recto')}"
             head_boxes.add(box)
             lines.extend([
-                f"@page :{side} {{",
+                f"@page :{PAGE_SIDE[side]} {{",
                 f"  @{box} {{",
                 f"    content: string({source});",
                 *(f"    {d}" for d in head_css),
@@ -1025,7 +1078,7 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
                 "",
             ])
     if head_boxes and "chapter-opening" in running_heads["suppressOn"]:
-        lines.extend(["@page chapter-opening {",
+        lines.extend([f"{CHAPTER_OPENING_PAGE} {{",
                       *(f"  @{box} {{ content: none; }}" for box in sorted(head_boxes)),
                       "}", ""])
 
@@ -1045,11 +1098,18 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
 
         if "chapter-opening" in folio["suppressOn"]:
             lines.extend([
-                "@page chapter-opening {",
+                f"{CHAPTER_OPENING_PAGE} {{",
                 f"  @{edge}-{align} {{ content: none; }}",
                 "}",
                 "",
             ])
+
+    # The page a recto start leaves empty stays empty.
+    blank_boxes = head_boxes | ({folio_pos} if folio_pos != "none" else set())
+    if blank_boxes:
+        lines.extend(["@page :blank {",
+                      *(f"  @{box} {{ content: none; }}" for box in sorted(blank_boxes)),
+                      "}", ""])
 
     # Chapter opening styles
     starts_on = BREAK_BEFORE[chapter_openings["startsOn"]]
@@ -1093,10 +1153,12 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         *(f".fit-{name} {{ letter-spacing: {em:g}em; }}" for name, em in FIT_TRACKING.items()),
         "",
         ".chapter {",
-        f"  page: chapter-opening;",
+        "  page: chapter;",
         f"  break-before: {starts_on};",
         "  counter-increment: chapter;",
         "}",
+        "",
+        ".page-break { break-after: page; }",
         "",
         f".chapter-title {{",
         f"  font-family: {heading_font_family};",
@@ -1160,6 +1222,21 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         ".verse-line {",
         "  text-indent: -1em;",
         "  padding-left: 1em;",
+        "}",
+        "",
+    ])
+
+    # Lists. An item's marker is its indent; a nested list sits in its item.
+    lines.extend([
+        "ul, ol {",
+        "  margin: 0.5em 0;",
+        "  padding-left: 2em;",
+        "}",
+        "li ul, li ol {",
+        "  margin: 0;",
+        "}",
+        "li p {",
+        "  text-indent: 0;",
         "}",
         "",
     ])
@@ -1311,6 +1388,7 @@ def emit_css(designspec: dict, bleed_mm: float = 0.0) -> str:
         ".front-matter, .back-matter {",
         "  break-before: recto;",
         "}",
+        ".back-matter { string-set: chapter-title attr(data-head); }",
         ".titlePage {",
         "  text-align: center;",
         "  padding-top: 30%;",

@@ -8,7 +8,7 @@ import type { FastifyInstance } from 'fastify';
 import { loadOwned, withTenant } from '../db.js';
 
 export async function registerTitles(server: FastifyInstance): Promise<void> {
-  server.post<{ Body: { title: string; author?: string } }>(
+  server.post<{ Body: { title: string; author?: string; language?: string } }>(
     '/v1/titles',
     {
       config: { auth: 'tenant' },
@@ -18,25 +18,27 @@ export async function registerTitles(server: FastifyInstance): Promise<void> {
           required: ['title'],
           properties: {
             title: { type: 'string', minLength: 1 },
-            author: { type: 'string' },
+            // ast/1's limits: both go into the book's metadata.
+            author: { type: 'string', maxLength: 256 },
+            language: { type: 'string', pattern: '^[a-z]{2,3}(-[A-Z]{2})?$' },
           },
         },
       },
     },
     async (request, reply) => {
-      const { title, author } = request.body;
+      const { title, author, language } = request.body;
       // randomBytes, not Math.random: a guessable resource id is an enumeration vector
       // once these are tenant-scoped.
       const id = `title-${randomBytes(9).toString('base64url')}`;
       const result = await withTenant(request.tenantId, (client) =>
         client.query(
-          'INSERT INTO titles (id, tenant_id, title, author) VALUES ($1, $2, $3, $4) RETURNING *',
-          [id, request.tenantId, title, author ?? null]
+          'INSERT INTO titles (id, tenant_id, title, author, language) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+          [id, request.tenantId, title, author ?? null, language ?? null]
         )
       );
       const record = result.rows[0];
       reply.code(201);
-      return { id: record.id, tenantId: record.tenant_id, title: record.title, author: record.author, createdAt: record.created_at };
+      return { id: record.id, tenantId: record.tenant_id, title: record.title, author: record.author, language: record.language, createdAt: record.created_at };
     }
   );
 
@@ -50,7 +52,7 @@ export async function registerTitles(server: FastifyInstance): Promise<void> {
         // nonexistent one.
         return reply.code(404).send({ error: 'not found' });
       }
-      return { id: record.id, tenantId: record.tenant_id, title: record.title, author: record.author, createdAt: record.created_at, status: 'active' };
+      return { id: record.id, tenantId: record.tenant_id, title: record.title, author: record.author, language: record.language, createdAt: record.created_at, status: 'active' };
     }
   );
 

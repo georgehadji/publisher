@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Callable
 
@@ -81,11 +82,12 @@ def add_unsatisfiable_stage_input(root: Path) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def add_freetext_field_to_structure_route(root: Path) -> None:
+def add_freetext_field_to_structure_route(root: Path, field: dict = {"type": "string"}) -> None:
     """An open string field with no enum/const on a structure-route schema."""
     path = root / "schemas" / "classification" / "classification.schema.json"
     schema = json.loads(path.read_text(encoding="utf-8"))
-    schema["properties"]["metaGateFreeText"] = {"type": "string"}
+    schema["$defs"]["metaGateText"] = {"type": "string"}
+    schema["properties"]["metaGateFreeText"] = field
     path.write_text(json.dumps(schema, indent=2) + "\n", encoding="utf-8")
 
 
@@ -124,7 +126,8 @@ def add_platform_to_services_import(root: Path) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def add_tenant_id_set_outside_with_tenant(root: Path) -> None:
+def add_tenant_id_set_outside_with_tenant(
+        root: Path, sql: str = "set_config('app.tenant_id', 'meta-gate-probe', true)") -> None:
     """A route sets the RLS GUC directly instead of going through
     withTenant (E4.3) -- exactly the shape that would let a handler set it
     to a value that never passed through auth."""
@@ -135,7 +138,7 @@ def add_tenant_id_set_outside_with_tenant(root: Path) -> None:
     text = text.replace(
         needle,
         needle + "\n  // meta-gate probe: bypasses withTenant\n"
-        "  void \"set_config('app.tenant_id', 'meta-gate-probe', true)\";\n",
+        f'  void "{sql}";\n',
         1,
     )
     path.write_text(text, encoding="utf-8")
@@ -276,6 +279,27 @@ GATES: list[Gate] = [
         cwd=".",
         mutate=add_freetext_field_to_structure_route,
     ),
+    # DH43: spellings of the same two mistakes that each lint once let through.
+    *(Gate(
+        id=f"schema-freetext-{name}",
+        cmd=[sys.executable, "tools/lint_schemas.py"],
+        cwd=".",
+        mutate=partial(add_freetext_field_to_structure_route, field=field),
+    ) for name, field in {
+        "type-list": {"type": ["string", "null"]},
+        "ref": {"$ref": "#/$defs/metaGateText"},
+        "empty": {},
+        "any-of": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+    }.items()),
+    *(Gate(
+        id=f"tenant-scoping-{name}",
+        cmd=[sys.executable, "tools/lint_tenant_scoping.py"],
+        cwd=".",
+        mutate=partial(add_tenant_id_set_outside_with_tenant, sql=sql),
+    ) for name, sql in {
+        "lower-case": "set local app.tenant_id = 'x'",
+        "session": "SET SESSION app.tenant_id = 'x'",
+    }.items()),
     Gate(
         id="stage-versions",
         cmd=[sys.executable, "tools/lint_stage_versions.py", "HEAD"],

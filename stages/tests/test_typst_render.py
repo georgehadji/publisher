@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -168,3 +169,41 @@ def test_equations_are_typst_math_in_the_pinned_math_face(tmp_path):
     assert re.search(r"grows as \$E[^$]*rho[^$]*\S\$(?:#box\(width: 0pt[^\n]*?\)\])?, and", main)
     assert 'fill: white, "E=18' in main          # the equation's text, hidden after it
     assert re.search(r"\$ sum_[^$]+ \$", main)
+
+
+@pytest.mark.skipif(not (HAVE_TOOLCHAIN and HAVE_FACE),
+                    reason="pandoc, typst or the GFS Didot face is not installed")
+def test_a_chapter_title_is_text_not_markup(tmp_path):
+    """Set as `["..."]` a title is markup: it printed in quotation marks, lost
+    its `#`, and one with a `$` failed the build."""
+    title = "C# and *stars* cost $5"
+    chapter = {**DOC["body"][0], "attrs": {"id": "ch1", "number": 1, "title": title}}
+    doc_path, typ_path = tmp_path / "doc.json", tmp_path / "styles.typ"
+    doc_path.write_text(json.dumps({**DOC, "body": [chapter]}), encoding="utf-8")
+    typ_path.write_text(_emit_typst(SPEC), encoding="utf-8")
+    ctx = StageCtx(build_id="t", deterministic_seed="t", deadline=datetime.now(timezone.utc),
+                   memory_budget_mb=512, work_dir=str(tmp_path), cas_root=str(tmp_path / "cas"))
+    paginate_typst(ctx, doc_path=str(doc_path), typ_path=str(typ_path))
+    assert f'#heading(level: 1, "{title}")' in (tmp_path / "typst" / "main.typ").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not (HAVE_TOOLCHAIN and HAVE_FACE and shutil.which("pdftotext")),
+                    reason="pandoc, typst, pdftotext or the GFS Didot face is not installed")
+def test_a_blank_page_is_empty_and_back_matter_is_headed_by_its_own_title(tmp_path):
+    def para(text):
+        return {"type": "paragraph", "content": [{"type": "text", "text": text}]}
+    doc = {"schema": "doc-effective/1", "metadata": {"title": "My Book", "language": "en-GB"},
+           "frontMatter": [{"type": "titlePage", "content": [para("Front")]}],
+           "body": [{"type": "chapter", "attrs": {"id": "c1", "number": 1, "title": "Chapter One"},
+                     "content": [para("Short.")]}],
+           "backMatter": [{"type": "colophon", "content": [para("Sources"), para("Set in Didot.")]}]}
+    (tmp_path / "doc.json").write_text(json.dumps(doc), encoding="utf-8")
+    (tmp_path / "styles.typ").write_text(_emit_typst(SPEC), encoding="utf-8")
+    ctx = StageCtx(build_id="t", deterministic_seed="t", deadline=datetime.now(timezone.utc),
+                   memory_budget_mb=256, work_dir=str(tmp_path), cas_root=str(tmp_path / "cas"))
+    paginate_typst(ctx, doc_path=str(tmp_path / "doc.json"), typ_path=str(tmp_path / "styles.typ"))
+    pdf = next((tmp_path / "typst").glob("*.pdf"))
+    text = subprocess.run(["pdftotext", "-layout", str(pdf), "-"], capture_output=True, check=True)
+    pages = [p.split() for p in text.stdout.decode("utf-8").split("\f")]
+    assert pages[1] == [] and pages[3] == []        # the blank versos
+    assert "SOURCES" in pages[4] and "CHAPTER" not in pages[4]

@@ -29,8 +29,10 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -40,7 +42,11 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 from lxml import etree
 
+from .language import book_language, word_language
+from .numbering import ListLevel, fold_lists, list_levels
 from .docx_rich import (
+    LIST_LEVELS,
+    _hidden,
     EQUATION,
     W,
     _toggle_on,
@@ -82,6 +88,14 @@ FRONT_MATTER_TYPE = "titlePage"
 # section runs 540, so the boundary is wide and this threshold sits in the gap.
 SUBSTANTIVE_PARAGRAPH_CHARS = 300
 
+# A chapter of short paragraphs -- dialogue -- has none that long, and chapter
+# one was filed as front matter. Its sentences together tell it apart: entries of
+# a contents page do not end like sentences, and a copyright page is shorter.
+# shortcut: about a printed page, set above what a copyright page usually holds;
+# no corpus manuscript has one. Retune when a real book is split in the wrong place.
+SUBSTANTIVE_SECTION_CHARS = 1500
+SENTENCE_END = re.compile(r"[.!?;…·—][\"'»”’)\]]*\s*$")
+
 # Marks the start of the TOC region. Front matter before it (title page,
 # dedication, epigraphs) can legitimately contain long paragraphs -- a block
 # epigraph easily clears the prose threshold -- so length alone cannot find the
@@ -116,6 +130,13 @@ NAMED_SECTION = re.compile(
     r"|(ΠΑΡΑΡΤΗΜΑ|APPENDIX)( \S+)?)$"
 )
 
+# A heading that names a part of the book ("PART TWO", "ΜΕΡΟΣ Β΄"): it holds
+# chapters, so its level is not the chapters' level. Matched on `_fold` text.
+PART_TITLE = re.compile(
+    r"^(PART|BOOK|ΜΕΡΟΣ)\s+(\d+|[IVXLC]+|[Α-Ω][΄'ʹ’]?|ONE|TWO|THREE|FOUR|FIVE|SIX|SEVEN|EIGHT|NINE|TEN"
+    r"|ΠΡΩΤΟ|ΔΕΥΤΕΡΟ|ΤΡΙΤΟ|ΤΕΤΑΡΤΟ|ΠΕΜΠΤΟ|ΕΚΤΟ)(\W|$)|^\S+ ΜΕΡΟΣ$"
+)
+
 # A section number the author typed: "4." or "4.3.1". Academic manuscripts
 # number their headings by hand and set them in bold Normal style -- no heading
 # style, not upper-case, so neither older signal fires. Depth 1 is a chapter;
@@ -123,6 +144,8 @@ NAMED_SECTION = re.compile(
 # 142 characters), hence a cap of their own.
 SECTION_NUMBER = re.compile(r"^(\d{1,2}(?:\.\d{1,2}){0,4})\.?\s+\S")
 MAX_NUMBERED_HEADING_CHARS = 160
+
+HEADING_STYLE = re.compile(r"^Heading ([1-9])$")
 
 # Confidence that a section is the structural type ingest gave it, on the rules
 # engine's scale: below 0.8 escalates for review (publisher_structure.rules,
@@ -184,6 +207,8 @@ class Block:
     is_heading_candidate: bool
     nodes: tuple[dict, ...] = ()
     heading_confidence: float | None = None
+    level: int | None = None        # N of a `Heading N` style, on a heading candidate
+    item: ListLevel | None = None   # its list marker; on a heading, the one that is lost
 
 
 def _fold(text: str) -> str:
@@ -296,7 +321,7 @@ def _is_page_boundary(p) -> bool:
 
 def read_blocks(
     path: str | Path, *, store_media: MediaSink | None = None,
-    ole_mathml: Sequence[str] | None = None,
+    ole_mathml: Sequence[str] | None = None, lost_numbers: dict[str, int] | None = None,
 ) -> tuple[list[Block], list[str]]:
     """Read a DOCX into ordered blocks, plus every source string it contained.
 
@@ -307,17 +332,79 @@ def read_blocks(
 
     `ole_mathml`, when given, is the MathML of the manuscript's OLE equations in
     document order (`ole_math`); without it they are reported, not converted.
+
+    `lost_numbers`, when given, receives how many of Word's automatic numbers the
+    book will not print: on `headings`, and on `items` whose marker is not a plain
+    number ("1.1").
     """
     queue = OleQueue(ole_mathml) if ole_mathml is not None else None
     token = OLE_QUEUE.set(queue)
     try:
-        return _read_blocks(path, store_media, queue)
+        document = docx.Document(str(path))
+        levels = _list_levels(document)
+        levels_token = LIST_LEVELS.set(levels)
+        try:
+            blocks, sources = _read_blocks(document, store_media, queue)
+        finally:
+            LIST_LEVELS.reset(levels_token)
     finally:
         OLE_QUEUE.reset(token)
+    blocks = _lists(blocks)
+    if lost_numbers is not None:
+        headings = [b.item for b in blocks if b.item]
+        lost_numbers["headings"] = sum(level.ordered for level in headings)
+        lost_numbers["items"] = (sum(not level.exact for p, level in levels.items() if _has_text(p))
+                                 - sum(not level.exact for level in headings))
+    return blocks, sources
 
 
-def _read_blocks(path, store_media, queue):
-    document = docx.Document(str(path))
+def _has_text(p) -> bool:
+    return any((t.text or "").strip() for t in p.iter(f"{W}t"))
+
+
+def _list_levels(document) -> dict:
+    """`numbering.list_levels` for a whole manuscript, leaving out paragraphs a
+    tracked change deleted: Word's final view does not number those."""
+    part = next((rel.target_part for rel in document.part.rels.values()
+                 if not rel.is_external and rel.reltype.endswith("/numbering")), None)
+    default = document.styles.default(WD_STYLE_TYPE.PARAGRAPH)
+    return list_levels(
+        (p for p in document.element.body.iter(f"{W}p") if not _hidden(p)
+         and (_has_text(p) or p.find(f"{W}pPr/{W}rPr/{W}del") is None)),
+        etree.fromstring(part.blob) if part is not None else None,
+        document.styles.element, default.style_id if default is not None else None)
+
+
+def _lists(blocks: list[Block]) -> list[Block]:
+    """Runs of adjacent list items as one block each, holding their `list` nodes.
+
+    A list item is not a heading, however it is written ("NATO" in capitals).
+    Two exceptions keep their reading: a `Heading N` style, and a heading that
+    stands alone at its level of its list, which is how a book with numbered chapter titles
+    and no styles looks.
+    """
+    def alone(i: int) -> bool:
+        return not any(0 <= j < len(blocks) and blocks[j].item
+                       and (blocks[j].item.list_id, blocks[j].item.depth)
+                       == (blocks[i].item.list_id, blocks[i].item.depth) for j in (i - 1, i + 1))
+
+    def is_item(i: int) -> bool:
+        block = blocks[i]
+        if block.item is None or block.nodes[0].get("type") == "heading":
+            return False
+        return not block.is_heading_candidate or not (block.style.startswith("Heading") or alone(i))
+
+    result: list[Block] = []
+    for listed, run in groupby(range(len(blocks)), key=is_item):
+        members = [blocks[i] for i in run]
+        if listed:
+            members = [Block(" ".join(b.text for b in members if b.text), members[0].style, False,
+                             tuple(fold_lists([(b.item, b.nodes) for b in members])))]
+        result.extend(members)
+    return result
+
+
+def _read_blocks(document, store_media, queue):
     part = document.part
     # Style names resolved once. `Paragraph.style` re-derives the default style
     # by scanning every style for each unstyled paragraph: 43 s of a 45 s ingest
@@ -365,7 +452,10 @@ def _read_blocks(path, store_media, queue):
         upper = short and _is_upper(text)
         styled = style.startswith("Heading")
         toc_entry = style.lower().startswith("toc ")
-        is_heading = bool(text) and short and (upper or styled) and not toc_entry
+        # Capitals around an equation ("ΑΝ x = 1") are as likely a line of
+        # mathematics as a title: a paragraph, scored for review below (DH33).
+        guessed = upper and not styled and _has_equation(nodes[:1])
+        is_heading = bool(text) and short and (upper or styled) and not toc_entry and not guessed
         confidence = None
         if is_heading:
             confidence = (STYLED_UPPER_HEADING if upper and styled
@@ -380,11 +470,14 @@ def _read_blocks(path, store_media, queue):
                           "content": nodes[0]["content"], "confidence": bold_confidence}, *nodes[1:]]
         if (not is_heading and not toc_entry and short and len(nodes) == 1
                 and nodes[0].get("type") == "paragraph"
-                and any(p.match(text.strip()) for p in CHAPTER_TITLE_PATTERNS)):
+                and (guessed or any(p.match(text.strip()) for p in CHAPTER_TITLE_PATTERNS))):
             # A chapter title nobody styled ("Chapter 3" in body text). Scored
             # wherever it stands, front and back matter included (B6).
             nodes = [{**nodes[0], "confidence": TITLE_LIKE_PARAGRAPH}]
-        blocks.append(Block(text, style, is_heading, tuple(nodes), confidence))
+        level = HEADING_STYLE.match(style) if is_heading else None
+        blocks.append(Block(text, style, is_heading, tuple(nodes), confidence,
+                            int(level.group(1)) if level else None,
+                            None if toc_entry else LIST_LEVELS.get().get(item._p)))
 
     if queue is not None and queue.taken != len(queue.items):
         raise UnsupportedContent(f"{len(queue.items)} OLE equations were converted but the manuscript "
@@ -404,9 +497,61 @@ def _node_text(node) -> str:
         return ""
     if node.get("type") == "text":
         return node.get("text", "")
+    if node.get("type") == "hardBreak":
+        return " "                              # docx_rich: a line break is a space
     if node.get("type") in ("math", "equation"):
         return EQUATION                         # docx_rich: its MathML is checked on its own
     return _node_text(node.get("content") or [])
+
+
+def chapter_level(blocks: Sequence[Block]) -> int | None:
+    """The `Heading N` level that opens chapters: the shallowest used at least
+    twice (one used once is usually the book's title), else the shallowest used.
+
+    Not counted: a part, the contents page, a back-matter title, and anything
+    after the last bibliography title, where authors style citations as headings.
+    Adjacent headings of one level are one title, so they count once.
+    """
+    end = max((i for i, b in enumerate(blocks) if b.is_heading_candidate
+               and _back_matter_type(b.text) == "bibliography"), default=len(blocks))
+    levels = [b.level if b.level and not (PART_TITLE.match(_fold(b.text)) or _is_toc_marker(b.text)
+                                          or _back_matter_type(b.text)) else None
+              for b in blocks[:end]]
+    titles = Counter(level for level, before in zip(levels, [None, *levels]) if level and level != before)
+    return min((level for level, n in titles.items() if n > 1), default=min(titles, default=None))
+
+
+def _sections_within_chapters(blocks: list[Block]) -> list[Block]:
+    """Headings deeper than the chapters' own, turned into `heading` nodes that
+    stay where they are (DH32). `Heading 2` and `Heading 3` used to open chapters.
+
+    The level is counted from the chapter's, as `_heading_depth` counts: the
+    first one below it is 2. A bibliography keeps its styled citations.
+    """
+    top = chapter_level(blocks)
+    if top is None:
+        return blocks
+    result, kind = [], None
+    for block in blocks:
+        if block.is_heading_candidate:
+            deeper = (block.level or 0) > top and not _is_toc_marker(block.text)
+            if deeper and kind != "bibliography":
+                level = min(block.level - top + 1, 6)
+                block = replace(block, is_heading_candidate=False, nodes=tuple(
+                    {"type": "heading", "attrs": {"level": level}, "content": n["content"],
+                     "confidence": block.heading_confidence} if n.get("type") == "paragraph" else n
+                    for n in block.nodes))
+            else:
+                kind = _back_matter_type(block.text) or kind
+        result.append(block)
+    return result
+
+
+def _one_title(before: Block, block: Block) -> bool:
+    """Adjacent headings are lines of one title, unless their styles give them
+    different levels. A part's name still joins its first chapter's."""
+    return (None in (before.level, block.level) or before.level == block.level
+            or bool(PART_TITLE.match(_fold(before.text))))
 
 
 def _group_headings(
@@ -424,7 +569,7 @@ def _group_headings(
     Consecutive heading candidates collapse into a single title: a display
     title set over three lines ("Β΄ ΕΝΟΤΗΤΑ" / "ΜΗΧΑΝΙΚΗ ΨΥΧΗ" / "ΚΑΙ" /
     "ΕΥΧΑΡΙΣΤΙΑΚΟ ΠΟΤΗΡΙΟ") is one heading, not four empty chapters -- and is
-    only as certain as its least certain line.
+    only as certain as its least certain line (`_one_title`).
 
     The leading run before the first heading is returned with an empty title
     and no confidence: no heading decision was made for it.
@@ -473,6 +618,8 @@ def _group_headings(
                 current_lines = lines_of([block])
                 seen_heading = True
                 continue
+            if title_parts and not _one_title(title_parts[-1], block):
+                take_title()
             if not title_parts:
                 # Starting a new heading: close out the previous section.
                 close()
@@ -508,8 +655,28 @@ def _is_toc_marker(title: str) -> bool:
     return any(p.search(folded) for p in TOC_PATTERNS)
 
 
+def _unlisted(nodes: list[dict]) -> Iterator[dict]:
+    """`nodes` with each list as its items' own blocks: a contents page set as a
+    list is many short lines, not one long paragraph."""
+    for node in nodes:
+        if node.get("type") == "list":
+            for item in node["content"]:
+                yield from _unlisted(item["content"])
+        else:
+            yield node
+
+
 def _is_substantive(nodes: list[dict]) -> bool:
-    return any(len(_node_text(n)) >= SUBSTANTIVE_PARAGRAPH_CHARS for n in nodes)
+    return any(len(_node_text(n)) >= SUBSTANTIVE_PARAGRAPH_CHARS for n in _unlisted(nodes))
+
+
+def _is_body(title: str, nodes: list[dict]) -> bool:
+    """Real prose: one long paragraph, or sentences that add up (DH36)."""
+    if _is_substantive(nodes):
+        return True
+    texts = [_node_text(n) for n in _unlisted(nodes)]
+    return (not _is_toc_marker(title)
+            and sum(len(t) for t in texts if SENTENCE_END.search(t)) >= SUBSTANTIVE_SECTION_CHARS)
 
 
 def _find_body_start(sections: list[tuple]) -> int:
@@ -527,7 +694,7 @@ def _find_body_start(sections: list[tuple]) -> int:
             break
 
     for i in range(start, len(sections)):
-        if _is_substantive(sections[i][1]):
+        if _is_body(*sections[i][:2]):
             return i
 
     # No section anywhere clears the prose bar. Treat the first heading as the
@@ -596,6 +763,18 @@ def _assign_source_refs(ast: dict) -> None:
         walk(ast.get(root))
 
 
+def _has_equation(nodes: Sequence[dict]) -> bool:
+    return any(child.get("type") == "math" for node in nodes if node.get("type") == "paragraph"
+               for child in node["content"])
+
+
+def _refuse_equation(what: str, text: str) -> None:
+    """Titles and captions are plain strings in the schema, so an equation in one
+    became an unreadable character and was lost (DH33)."""
+    raise IngestError(f"The {what} {text.replace(EQUATION, '[equation]')[:120]!r} holds an equation, which a "
+                      f"{what} cannot carry. Type the equation as text, or move it to the paragraph below.")
+
+
 def _attach_captions(nodes) -> None:
     """Move a caption the author typed as prose under a figure into that
     figure's `caption` (W9). The paragraph is REMOVED, so the text moves rather
@@ -617,6 +796,8 @@ def _attach_captions(nodes) -> None:
                     and isinstance(following, dict) and following.get("type") == "paragraph"):
                 text = _node_text(following).strip()
                 if CAPTION.match(_fold(text)) and len(text) <= MAX_CAPTION_CHARS:
+                    if _has_equation([following]):
+                        _refuse_equation("caption", text)
                     node["attrs"]["caption"] = text
                     del nodes[i + 1]
         i += 1
@@ -676,28 +857,35 @@ def docx_to_ast(
     path: str | Path,
     *,
     title: str | None = None,
-    language: str = "el-GR",
+    author: str | None = None,
+    language: str | None = None,
     manuscript_id: str | None = None,
     store_media: MediaSink | None = None,
     ole_mathml: Sequence[str] | None = None,
+    lost_numbers: dict[str, int] | None = None,
 ) -> dict:
     """Convert a DOCX manuscript into an `ast/1` document.
 
-    `ole_mathml`: see `read_blocks`.
+    `language` is the declared one; without it the manuscript decides
+    (`language.book_language`), and the AST has none if that is not known.
+
+    `ole_mathml`, `lost_numbers`: see `read_blocks`.
 
     `store_media` receives `(bytes, media_type, original_name)` for each
     embedded image and returns its sha256; the AST then references the image by
     that hash. Omit it only for manuscripts known to have no images -- a
     picture met with no sink raises rather than being silently dropped.
 
-    Raises `IngestError` if any DOCX text would be lost.
+    Raises `IngestError` if any DOCX text would be lost, an equation in a
+    chapter title or a caption included.
     """
     source = Path(path)
     if not source.exists():
         raise IngestError(f"DOCX not found: {source}")
 
     try:
-        blocks, sources = read_blocks(source, store_media=store_media, ole_mathml=ole_mathml)
+        blocks, sources = read_blocks(source, store_media=store_media, ole_mathml=ole_mathml,
+                                      lost_numbers=lost_numbers)
     except (MediaNotStorable, UnsupportedContent) as e:
         raise IngestError(str(e)) from e
     except etree.XMLSyntaxError as e:
@@ -714,13 +902,13 @@ def docx_to_ast(
     if not blocks:
         raise IngestError(f"DOCX contains no text: {source}")
 
-    sections = _group_headings(blocks)
+    sections = _group_headings(_sections_within_chapters(blocks))
     body_start = _find_body_start(sections)
     # Front matter's confidence is in its PLACEMENT (before the body, not chapter
     # one), which is only as good as the boundary. Its subtype is deliberately
     # not scored: FRONT_MATTER_TYPE lumps title page, dedication and epigraphs
     # on purpose, and flagging that lump would bury every real question.
-    split_found = body_start < len(sections) and _is_substantive(sections[body_start][1])
+    split_found = body_start < len(sections) and _is_body(*sections[body_start][:2])
     front_confidence = BODY_SPLIT_BY_PROSE if split_found else BODY_SPLIT_FALLBACK
 
     front_matter: list[dict] = []
@@ -777,6 +965,8 @@ def docx_to_ast(
             back_matter[-1]["content"].extend([*title_paragraphs, *content])
             continue
 
+        if _has_equation(title_lines):
+            _refuse_equation("chapter title", section_title)
         chapter_number += 1
         chapter = {
             "type": "chapter",
@@ -814,7 +1004,6 @@ def docx_to_ast(
         "schema": "ast/1",
         "metadata": {
             "title": title or source.stem,
-            "language": language,
         },
         "frontMatter": front_matter,
         "body": body,
@@ -827,12 +1016,17 @@ def docx_to_ast(
         },
     }
 
+    if author:
+        ast["metadata"]["contributors"] = [{"role": "author", "displayName": author}]
+
     for root in (front_matter, body, back_matter):
         _attach_captions(root)
     _assign_source_refs(ast)
     _assert_no_text_lost(sources, ast)
 
     all_text = " ".join(b.text for b in blocks)
+    if found := book_language(language, all_text, word_language(source)):
+        ast["metadata"]["language"] = found
     ast["integrityHash"] = "sha256:" + hashlib.sha256(
         all_text.encode("utf-8")
     ).hexdigest()

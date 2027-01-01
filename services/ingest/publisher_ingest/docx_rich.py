@@ -33,6 +33,7 @@ from typing import Callable, Optional
 
 from lxml import etree
 
+from .numbering import fold_lists
 from .ole_math import is_ole_equation
 from .omml import UnsupportedMath, omml_text, to_mathml
 
@@ -196,11 +197,9 @@ def _merge_text(nodes: list[dict]) -> list[dict]:
     return merged
 
 
-def _figure_from_run(run: etree._Element, part, sink: Optional[MediaSink]) -> Optional[dict]:
-    """Build a `figure` node from a run containing a DrawingML picture."""
-    blip = run.find(f".//{A}blip")
-    if blip is None:
-        return None
+def _figure_from_blip(blip: etree._Element, run: etree._Element, part,
+                      sink: Optional[MediaSink]) -> Optional[dict]:
+    """Build a `figure` node from one DrawingML picture of the drawing `run`."""
     rid = blip.get(f"{R}embed")
     if not rid:
         return None
@@ -275,6 +274,8 @@ class OleQueue:
         return self.items[self.taken - 1]
 
 
+# Each list paragraph's marker (`numbering.list_levels`), held the same way.
+LIST_LEVELS: contextvars.ContextVar[dict] = contextvars.ContextVar("list_levels", default={})
 OLE_QUEUE: contextvars.ContextVar[Optional[OleQueue]] = contextvars.ContextVar("ole_queue", default=None)
 
 
@@ -323,6 +324,7 @@ def _inline_runs(
                 source.append(char)
             elif tag in (f"{W}br", f"{W}cr"):
                 nodes.append({"type": "hardBreak"})
+                source.append(" ")
             elif tag in (f"{W}footnoteReference", f"{W}endnoteReference") and footnote_refs is not None:
                 # Reference recorded, NO marker text emitted. Every target
                 # engine numbers its own call -- Typst `#footnote`, CSS
@@ -336,9 +338,13 @@ def _inline_runs(
                 nodes.append({"type": "math", "content": OLE_QUEUE.get().take()})
                 source.append(EQUATION)
             elif tag in (f"{W}drawing", f"{W}pict", f"{W}object"):
-                figure = _figure_from_run(run, part, sink)
-                if figure is not None:
-                    nodes.append({"__block__": figure})
+                for blip in child.iter(f"{A}blip"):
+                    if next(blip.iterancestors(f"{W}txbxContent", child.tag)) is not child \
+                            or _hidden(blip):
+                        continue                # a text box's own picture: blocks_of below
+                    figure = _figure_from_blip(blip, child, part, sink)
+                    if figure is not None:
+                        nodes.append({"__block__": figure})
                 # ponytail: a SmartArt becomes its words, one paragraph per
                 # label, in the diagram's data order -- the layout (arrows,
                 # cycles) is lost. Render the drawing if a book needs the shape.
@@ -438,22 +444,23 @@ def read_footnotes(document, sink: Optional[MediaSink] = None) -> dict[str, list
     return notes
 
 
-def block_children(container: etree._Element):
-    """The `w:p` and `w:tbl` of a body, cell or text box, in document order.
+def block_children(container: etree._Element, tags: tuple[str, ...] = (f"{W}p", f"{W}tbl")):
+    """The `w:p` and `w:tbl` of a body, cell or text box, in document order; or,
+    with `tags`, a table's rows or a row's cells.
 
-    Block-level content controls and custom XML are looked through: a publisher's
+    Content controls and custom XML are looked through: a publisher's
     template routinely wraps whole paragraphs in `w:sdt`, and a walk of direct
     children alone skipped every one.
     """
     for child in container:
-        if child.tag in (f"{W}p", f"{W}tbl"):
+        if child.tag in tags:
             yield child
         elif child.tag == f"{W}sdt":
             content = child.find(f"{W}sdtContent")
             if content is not None:
-                yield from block_children(content)
+                yield from block_children(content, tags)
         elif child.tag == f"{W}customXml":
-            yield from block_children(child)
+            yield from block_children(child, tags)
 
 
 def blocks_of(
@@ -465,20 +472,21 @@ def blocks_of(
     sink: Optional[MediaSink],
 ) -> tuple[list[dict], list[str]]:
     """AST blocks for every paragraph and table in a cell or text box."""
-    blocks: list[dict] = []
+    blocks: list[tuple] = []
     sources: list[str] = []
     for el in block_children(container):
         if el.tag == f"{W}tbl":
             node, texts = table_block(el, part, footnotes=footnotes,
                                       footnote_refs=footnote_refs, sink=sink)
             if node is not None:
-                blocks.append(node)
+                blocks.append((None, [node]))
         else:
             nodes, texts = paragraph_blocks(el, part, footnotes=footnotes,
                                             footnote_refs=footnote_refs, sink=sink)
-            blocks.extend(nodes)
+            if nodes:
+                blocks.append((LIST_LEVELS.get().get(el), nodes))
         sources.extend(texts)
-    return blocks, sources
+    return fold_lists(blocks), sources
 
 
 def paragraph_blocks(
@@ -540,9 +548,10 @@ def table_block(
     rows: list[dict] = []
     sources: list[str] = []
 
-    for tr in tbl.findall(f"{W}tr"):
+    table_rows = list(block_children(tbl, (f"{W}tr",)))
+    for tr in table_rows:
         cells: list[dict] = []
-        for tc in tr.findall(f"{W}tc"):
+        for tc in block_children(tr, (f"{W}tc",)):
             content, texts = blocks_of(tc, part, footnotes=footnotes,
                                        footnote_refs=footnote_refs, sink=sink)
             sources.extend(texts)
@@ -562,8 +571,7 @@ def table_block(
         return None, sources
     # `w:tblHeader` marks a row that repeats across page breaks -- the only
     # header signal a plain manuscript carries.
-    first = tbl.find(f"{W}tr")
-    if first is not None and first.find(f"{W}trPr/{W}tblHeader") is not None:
+    if table_rows[0].find(f"{W}trPr/{W}tblHeader") is not None:
         rows[0]["attrs"] = {"header": True}
     return {"type": "table", "content": rows}, sources
 
@@ -683,7 +691,8 @@ def source_texts(document) -> list[str]:
                 texts.append(EQUATION)          # one numbered equation; its number is not text
                 continue
             chars: list[str] = []
-            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath", f"{W}object"):
+            for el in para.iter(f"{W}t", f"{W}tab", f"{W}noBreakHyphen", f"{W}sym", f"{M}oMath", f"{W}object",
+                                f"{W}br", f"{W}cr"):
                 # Only this paragraph's own text: a text box's paragraphs nest
                 # inside it and are counted on their own.
                 owner = next(el.iterancestors(f"{W}p"))

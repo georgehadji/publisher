@@ -210,3 +210,32 @@ async def _the_completed_query_reports_stages_while_the_build_is_still_running()
             release.set()
             final = await handle.result()
     assert list(final) == ["extract", "preflight"]
+
+
+def test_a_stage_that_crashes_every_time_fails_the_build_after_three_attempts():
+    asyncio.run(_a_stage_that_crashes_every_time_fails_the_build_after_three_attempts())
+
+
+async def _a_stage_that_crashes_every_time_fails_the_build_after_three_attempts():
+    """DH16: Temporal's default policy retries without end."""
+    from temporalio import activity as activity_module
+    from temporalio.client import WorkflowFailureError
+
+    attempts: list[int] = []
+
+    @activity_module.defn(name="run_stage_activity")
+    async def crash(payload: StageActivityInput) -> StageActivityOutput:
+        attempts.append(activity_module.info().attempt)
+        raise RuntimeError("boom")
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with Worker(env.client, task_queue="q.orchestrator", workflows=[BuildWorkflow], activities=[crash]):
+            with pytest.raises(WorkflowFailureError):
+                await asyncio.wait_for(env.client.execute_workflow(
+                    BuildWorkflow.run,
+                    BuildWorkflowInput(build_id="b5", order=["package"], initial_inputs={},
+                                       cas_root="/data/cas", database_url="postgresql://unused/unused",
+                                       queue_by_stage={"package": "q.orchestrator"},
+                                       timeout_by_stage={"package": 60}),
+                    id="wf-b5", task_queue="q.orchestrator"), timeout=30)
+    assert attempts == [1, 2, 3]

@@ -33,9 +33,10 @@ ALLOWED_FILE = API_SRC / "db.ts"
 
 # Either spelling of setting the GUC: the `set_config()` function (what
 # `withTenant` itself uses, since it accepts a bind parameter) or a literal
-# `SET`/`SET LOCAL` statement (not parameterizable, but a determined author
+# `SET`/`SET LOCAL`/`SET SESSION` statement (not parameterizable, but a determined author
 # could still write one with a string-interpolated value).
-_PATTERN = re.compile(r"set_config\s*\(\s*['\"]app\.tenant_id|SET\s+(LOCAL\s+)?app\.tenant_id")
+_PATTERN = re.compile(r"set_config\s*\(\s*['\"]app\.tenant_id|SET\s+((LOCAL|SESSION)\s+)?app\.tenant_id",
+                      re.IGNORECASE)   # as SQL reads it
 
 
 def main() -> int:

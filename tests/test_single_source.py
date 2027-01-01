@@ -38,6 +38,17 @@ def test_builds_error_kind_check_accepts_every_kind_the_worker_writes():
     assert allowed == _error_kinds() | {worker.INTERNAL, worker.EXHAUSTED}
 
 
+def test_a_title_s_language_and_author_fit_the_ast():
+    """A title the API accepts must make a valid ast/1."""
+    defs = json.loads(_read("schemas/ast/ast.schema.json"))["$defs"]
+    pattern = defs["metadata"]["properties"]["language"]["pattern"]
+    route = _read("packages/api/src/routes/titles.ts")
+    assert f"language: {{ type: 'string', pattern: '{pattern}' }}" in route
+    assert f"language ~ '{pattern}'" in _read("platform/db/migrations/009_title_language.sql")
+    limit = defs["contributor"]["properties"]["displayName"]["maxLength"]
+    assert f"author: {{ type: 'string', maxLength: {limit} }}" in route
+
+
 def test_manifest_and_typescript_error_kinds_are_the_registrys():
     manifest = json.loads(_read("schemas/manifest/manifest.schema.json"))
     assert set(manifest["$defs"]["stageError"]["properties"]["kind"]["enum"]) == _error_kinds()

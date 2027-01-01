@@ -313,6 +313,8 @@ def _plain_text(node: dict) -> str:
             parts.append(child.get("text", ""))
         elif child.get("type") == "hardBreak":
             parts.append(" ")
+        elif child.get("type") == "math":
+            raise InapplicableOverride("it holds an equation, which a chapter title cannot carry")
         else:
             parts.append(_plain_text(child))
     return " ".join("".join(parts).split())
@@ -625,9 +627,38 @@ def _edit_holding_list(ast: dict, source_ref: str, edit) -> Optional[dict]:
     return walk(ast)
 
 
+def _end_with_notes(items: list, index: int) -> int:
+    """Where the block at `index` ends: after the notes that follow it, which
+    are its own (rendering._render_content)."""
+    end = index + 1
+    if items[index].get("type") not in (*_NOTES, *_INSERTABLE):
+        while end < len(items) and items[end].get("type") in _NOTES:
+            end += 1
+    return end
+
+
+def _in_its_item(ast: dict, source_ref: str) -> dict:
+    """The document with a list item's only block marked by moving its sourceRef
+    up to the item, and to the list when that is its only item: deleting what an
+    item says deletes the item, not leaving an empty number behind."""
+    def walk(node):
+        if not isinstance(node, dict):
+            return node
+        out = {**node, **{key: [walk(child) for child in node[key]]
+                          for key in _CHILD_KEYS if isinstance(node.get(key), list)}}
+        if out.get("type") in ("list-item", "list"):
+            first = out["content"][0]
+            if _matches(first, source_ref) and _end_with_notes(out["content"], 0) == len(out["content"]):
+                return {**out, "sourceRef": first["sourceRef"]}
+        return out
+    return walk(ast)
+
+
 def _op_delete(ast: dict, op: OverrideOp) -> dict:
     """Removes the node. It used to be marked `_deleted` -- which no renderer
-    reads, so a "deleted" paragraph still printed."""
+    reads, so a "deleted" paragraph still printed.
+
+    A block's notes go with it; left behind, they became notes of the block before."""
     node = _find_by_source_ref(ast, op.sourceRef)
     if node is None:
         return ast
@@ -635,10 +666,13 @@ def _op_delete(ast: dict, op: OverrideOp) -> dict:
         # Renumber first, while the chapter still marks where "after" begins.
         ast = _shift_chapter_numbers(ast, (node.get("attrs") or {}).get("id"), -1)
 
+    ast = _in_its_item(ast, op.sourceRef)
+
     def edit(holder: str, items: list, index: int) -> list:
-        if len(items) == 1 and holder not in _MAY_BE_EMPTY:
+        end = _end_with_notes(items, index)
+        if end - index == len(items) and holder not in _MAY_BE_EMPTY:
             raise InapplicableOverride(f"it is the only node in its {holder}, which cannot be empty")
-        return items[:index] + items[index + 1:]
+        return items[:index] + items[end:]
 
     return _edit_holding_list(ast, op.sourceRef, edit) or ast
 
@@ -646,6 +680,7 @@ def _op_delete(ast: dict, op: OverrideOp) -> dict:
 # What `insert` may add: structure with no text. Inserted words would reach the
 # book without ever passing the integrity gate, which runs before `resolve`.
 _INSERTABLE = ("sceneBreak", "pageBreak")
+_NOTES = ("footnote", "endnote")
 
 
 @functools.lru_cache(maxsize=1)
@@ -662,7 +697,7 @@ def _block_holders() -> frozenset:
 
 
 def _op_insert(ast: dict, op: OverrideOp) -> dict:
-    """Inserts a scene or page break after the target block. The break gets an
+    """Inserts a scene or page break after the target block and its notes. The break gets an
     id derived from the op, so a later `delete` can take it out again."""
     if op.value not in _INSERTABLE:
         raise InapplicableOverride(
@@ -673,7 +708,8 @@ def _op_insert(ast: dict, op: OverrideOp) -> dict:
     def edit(holder: str, items: list, index: int) -> list:
         if holder not in _block_holders():
             raise InapplicableOverride(f"a {op.value} cannot go inside a {holder}")
-        return items[:index + 1] + [new] + items[index + 1:]
+        end = _end_with_notes(items, index)
+        return items[:end] + [new] + items[end:]
 
     return _edit_holding_list(ast, op.sourceRef, edit) or ast
 
