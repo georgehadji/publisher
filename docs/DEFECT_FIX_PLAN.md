@@ -1,6 +1,6 @@
 # Defect fix plan — from the 2026-12-31 defect hunt
 
-**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8 and H9 are in review; nothing has landed.
+**Status:** plan, 2026-12-31, against `af47a53`. H0 decisions 1–4 accepted 2026-12-31. H1, H2, H3, H8, H9 and H10 are in review; nothing has landed.
 **Owns:** workstreams **H1–H13** and defects **DH1–DH44**.
 **Follows:** the defect hunt report, kept beside the repository in
 `../Publisher-defect-hunt/report.md`. Its defects 1 to 43 are DH1–DH43 here, because `D1`–`D10`
@@ -330,6 +330,19 @@ def chapter_level(blocks: Sequence[Block]) -> int | None:
 2. Make the change and compare. Every difference must be an improvement that a person has read.
 3. Confirm that accepted reviewer changes still find their targets when an affected book is ingested
    again. Report any that do not.
+
+**As built.** The level count leaves out part titles ("Part One", "ΜΕΡΟΣ Α΄"), the contents page,
+back-matter titles and citations styled as headings; counting them collapsed whole books into one or
+two chapters. A part's name still joins its first chapter's title, as before. A heading's level is
+counted from the chapter's, so the first level below a chapter is always 2. For DH36 only paragraphs
+that end like sentences count, and they must reach 1,500 characters together.
+
+- **Measured:** the seven corpus manuscripts come out unchanged, and every accepted change still finds
+  its target. The real manuscript is not in the repository and was not compared.
+- **Known limit:** parts named only by theme ("The Sea") look like chapters with sections, so their
+  chapters become headings. A reviewer can `promote` them.
+- **After ingesting an affected book again:** changes accepted on a chapter that is now a heading, or
+  whose title lost a merged line, are reported as orphaned. They are never applied elsewhere.
 
 **Stop condition:** if one rule cannot serve every manuscript, keep the present default and let the
 reviewer correct levels with the existing `promote` and `demote` operations.
