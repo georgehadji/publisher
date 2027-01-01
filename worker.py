@@ -235,7 +235,8 @@ def _renew_lease(conn, build_id: str) -> None:
     stage, so a long but healthy build never expires."""
     with conn.cursor() as cur:
         cur.execute(
-            "UPDATE builds SET lease_expires_at = now() + %s * interval '1 second' WHERE id = %s",
+            "UPDATE builds SET lease_expires_at = now() + %s * interval '1 second' "
+            "WHERE id = %s AND status = 'running'",
             (LEASE_SECONDS, build_id),
         )
         conn.commit()
@@ -363,7 +364,8 @@ def _initial_inputs_for(conn, build: dict, registry) -> dict:
     """
     document_id = build["document_id"]
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT source_sha256 FROM manuscripts WHERE id = %s", (document_id,))
+        cur.execute("SELECT m.source_sha256, t.title FROM manuscripts m "
+                    "JOIN titles t ON t.id = m.title_id WHERE m.id = %s", (document_id,))
         row = cur.fetchone()
 
     source_sha = (row or {}).get("source_sha256")
@@ -402,7 +404,8 @@ def _initial_inputs_for(conn, build: dict, registry) -> dict:
     design_stage = registry.selected_implementation("design-compile")
 
     initial_inputs = {
-        "ingest": {"docx_path": str(cas_path)},
+        # The CAS path names the bytes, not the book.
+        "ingest": {"docx_path": str(cas_path), "title": row["title"]},
         # E7.2: same bytes ingest consumes, off a separate root input under a
         # separate stage name -- runs in parallel, never feeds ingest.
         "manuscript-advisory": {"docx_path": str(cas_path)},
@@ -411,6 +414,7 @@ def _initial_inputs_for(conn, build: dict, registry) -> dict:
         design_stage: {"designspec_path": None, "profile_name": profile_name},
         finish_stage: {"profile_name": profile_name},
         "preflight": {"profile_name": profile_name},
+        "idml": {"profile_name": profile_name},   # only registered with PUBLISHER_EMIT_IDML
     }
     # E6.2: `structure-infer`'s `api_key` is a required root input with no
     # producer -- supplying it only when a real key is configured is what
@@ -501,10 +505,13 @@ def _fail(conn, build_id: str, error_kind: str, error_message: str) -> None:
     with conn.cursor() as cur:
         cur.execute(
             "UPDATE builds SET status = 'failed', error_kind = %s, error_message = %s, "
-            "completed_at = now() WHERE id = %s",
+            # Not once it is terminal: a worker that lost its lease must not
+            # overwrite the result of the one that finished the build.
+            "completed_at = now() WHERE id = %s AND status NOT IN ('completed', 'failed', 'dead')",
             (error_kind, error_message, build_id),
         )
-        _notify(conn, build_id, {"status": "failed", "error_kind": error_kind})
+        if cur.rowcount:
+            _notify(conn, build_id, {"status": "failed", "error_kind": error_kind})
         conn.commit()
 
 
@@ -678,7 +685,8 @@ def main() -> int:
                 run_build(conn, build)
                 _CURRENT_BUILD.clear()
                 continue
-        except psycopg2.OperationalError as e:
+        # InterfaceError: a cleanup on the connection that was just lost.
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
             _log_info("lost the database mid-poll, reconnecting", error=str(e))
         finally:
             conn.close()
