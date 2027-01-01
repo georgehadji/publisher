@@ -33,6 +33,7 @@ from conftest import (
     TEST_CAS_ROOT,
     _headers,
     api_server,
+    claim,
     create_uploaded_manuscript,
     insert_build,
     set_manuscript_source,
@@ -53,10 +54,7 @@ def _artifact_sha(db, build_id: str, schema_id: str) -> str | None:
 
 def _run_build(db, worker_module, build_id: str, document_id: str, tenant: str) -> dict:
     insert_build(db, build_id, document_id, tenant)
-    with db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT * FROM builds WHERE id = %s", (build_id,))
-        build = dict(cur.fetchone())
-    worker_module.run_build(db, build)
+    worker_module.run_build(db, claim(worker_module, db, build_id))
     with db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT status, error_kind FROM builds WHERE id = %s", (build_id,))
         return dict(cur.fetchone())
@@ -179,10 +177,7 @@ def test_unknown_profile_is_bad_input(db, worker_module, make_docx, register_ten
     build_id = f"test-{RUN_ID}-u2-badprofile"
     insert_build(db, build_id, ms_id, "test-tenant-u2-badprofile",
                  profile_ids='["No Such Profile"]')
-    with db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT * FROM builds WHERE id = %s", (build_id,))
-        build = dict(cur.fetchone())
-    worker_module.run_build(db, build)
+    worker_module.run_build(db, claim(worker_module, db, build_id))
     with db.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("SELECT status, error_kind FROM builds WHERE id = %s", (build_id,))
         status = dict(cur.fetchone())

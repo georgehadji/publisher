@@ -37,7 +37,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from conftest import RUN_ID, TEST_CAS_ROOT, insert_build, set_manuscript_source
+from conftest import RUN_ID, TEST_CAS_ROOT, claim, insert_build, set_manuscript_source
 # conftest puts tests/ on sys.path, and pytest imports it before this module.
 from proc_control import kill_tree, new_session_kwargs
 
@@ -134,8 +134,7 @@ def test_unexpected_exception_records_failed_then_reraises(db, worker_module, mo
     monkeypatch.setattr(worker_module.DagExecutor, "execute", boom)
 
     with pytest.raises(ValueError, match="simulated engine bug"):
-        worker_module.run_build(db, {"id": build_id, "tenant_id": "test-tenant-u1-crash",
-                                     "document_id": ms_id, "profile_ids": ["Generic 6x9"]})
+        worker_module.run_build(db, claim(worker_module, db, build_id))
 
     with db.cursor() as cur:
         cur.execute("SELECT status, error_kind, error_message FROM builds WHERE id = %s", (build_id,))
@@ -177,17 +176,69 @@ def test_a_second_cache_put_replaces_the_entry(db, db_url):
         db.commit()
 
 
-def test_a_worker_that_lost_its_lease_does_not_overwrite_the_result(db, worker_module, register_tenant):
-    """Its build was reclaimed and completed; failing late must not undo that."""
-    ms_id = register_tenant("u1-late")
-    build_id = f"test-{RUN_ID}-late"
+def _reclaim(db, worker_module, build_id: str) -> None:
+    """The build's lease runs out and another worker claims it."""
+    with db.cursor() as cur:
+        cur.execute("UPDATE builds SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", (build_id,))
+    db.commit()
+    claim(worker_module, db, build_id)
+
+
+def _state(db, build_id: str) -> tuple:
+    with db.cursor() as cur:
+        cur.execute("SELECT status, error_kind, attempt, lease_expires_at FROM builds WHERE id = %s", (build_id,))
+        state = cur.fetchone()
+        cur.execute("SELECT stage_name, status FROM build_stages WHERE build_id = %s", (build_id,))
+        return (*state, cur.fetchall())
+
+
+def test_only_the_owner_can_change_a_build(db, worker_module, register_tenant):
+    """DH23: these updates named only the build, so a worker whose lease ran out
+    could renew, fail or complete a build that another worker was running."""
+    ms_id, build_id = register_tenant("u1-late"), f"test-{RUN_ID}-late"
     insert_build(db, build_id, ms_id, "test-tenant-u1-late")
-    with db.cursor() as cur:
-        cur.execute("UPDATE builds SET status = 'completed' WHERE id = %s", (build_id,))
-    worker_module._fail(db, build_id, "infra", "late")
-    with db.cursor() as cur:
-        cur.execute("SELECT status, error_kind FROM builds WHERE id = %s", (build_id,))
-        assert tuple(cur.fetchone()) == ("completed", None)
+    late = worker_module.Lease(build_id, claim(worker_module, db, build_id)["attempt"])
+    _reclaim(db, worker_module, build_id)
+    owner = worker_module.Lease(build_id, late.attempt + 1)
+
+    def refused() -> None:
+        before = _state(db, build_id)
+        for write in (lambda: worker_module._renew_lease(db, late),
+                      lambda: worker_module._fail(db, late, "infra", "late"),
+                      lambda: worker_module._complete(db, late)):
+            with pytest.raises(worker_module.LeaseLost):
+                write()
+            db.commit()
+        assert _state(db, build_id) == before
+
+    refused()
+    worker_module._complete(db, owner)
+    assert _state(db, build_id)[0] == "completed"
+    refused()
+
+
+@pytest.mark.parametrize("outcome", ["finishes", "fails"])
+def test_a_stage_that_ends_after_the_build_was_reclaimed_records_nothing(
+        db, worker_module, monkeypatch, make_docx, register_tenant, outcome):
+    """Through the real executor: it wraps an error from a callback in a
+    StageError, which must not become a failure of the new owner's build."""
+    ms_id, build_id = register_tenant(f"u1-{outcome}"), f"test-{RUN_ID}-{outcome}"
+    set_manuscript_source(db, ms_id, make_docx("RECLAIMED", f"The stage {outcome} late."))
+    insert_build(db, build_id, ms_id, f"test-tenant-u1-{outcome}")
+    build = claim(worker_module, db, build_id)
+
+    class Store(worker_module.PostgresCacheStore):
+        def get(self, key):     # the first thing a stage does
+            _reclaim(db, worker_module, build_id)
+            if outcome == "fails":
+                raise ValueError("the stage crashed")
+            return super().get(key)
+
+    monkeypatch.setattr(worker_module, "PostgresCacheStore", Store)
+    with pytest.raises(worker_module.LeaseLost):
+        worker_module.run_build(db, build)
+    status, error_kind, attempt, _lease, recorded = _state(db, build_id)
+    assert (status, error_kind, attempt, recorded) == ("running", None, build["attempt"] + 1, [])
 
 
 def test_a_connection_lost_while_claiming_does_not_end_the_worker(db, worker_module, monkeypatch):

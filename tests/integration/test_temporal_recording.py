@@ -28,16 +28,17 @@ def _rows(db, table: str, build_id: str) -> list[dict]:
 
 def test_progress_then_a_refusal_are_recorded_once_each(db, require_postgres):
     build_id = "test-temporal-recording"
-    insert_build(db, build_id, "test-doc-temporal", TENANT)
+    insert_build(db, build_id, "test-doc-temporal", TENANT, status="running", attempt=1)
+    lease = worker_temporal.worker.Lease(build_id, 1)
     registry, recorded = get_registry(), set()
 
     finished = {"extract": worker_temporal.StageActivityOutput(**FINISHED)}
-    worker_temporal._record_outputs(db, build_id, TENANT, registry, ORDER, finished, recorded)
-    worker_temporal._record_outputs(db, build_id, TENANT, registry, ORDER, finished, recorded)
+    worker_temporal._record_outputs(db, lease, TENANT, registry, ORDER, finished, recorded)
+    worker_temporal._record_outputs(db, lease, TENANT, registry, ORDER, finished, recorded)
     db.commit()
     assert [(r["stage_name"], r["status"]) for r in _rows(db, "build_stages", build_id)] == [("extract", "completed")]
 
-    worker_temporal._record_failure(db, build_id, TENANT, registry, ORDER,
+    worker_temporal._record_failure(db, lease, TENANT, registry, ORDER,
                                     {**_details(), "message": "preflight refused"}, recorded)
     db.commit()
     stages_ = {r["stage_name"]: r for r in _rows(db, "build_stages", build_id)}

@@ -261,6 +261,17 @@ def insert_build(conn, build_id: str, document_id: str, tenant: str, status: str
     conn.commit()
 
 
+def claim(worker_module, conn, build_id: str) -> dict:
+    """Claim this build and no other, as the worker's poll loop would."""
+    with conn.cursor() as cur:   # the claim takes the oldest first
+        cur.execute("UPDATE builds SET created_at = '-infinity' WHERE id = %s", (build_id,))
+    conn.commit()
+    build = worker_module._claim_build(conn)
+    conn.commit()   # its RESET ROLE, as the poll loop does
+    assert build is not None and build["id"] == build_id
+    return build
+
+
 def insert_builds_bulk(conn, build_ids: list[str], document_id: str, tenant: str,
                        profile_ids: str = '["Generic 6x9"]') -> None:
     """Insert many 'queued' rows as ONE transaction (one commit at the end),
