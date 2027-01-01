@@ -120,7 +120,11 @@ def test_a_timeout_also_kills_what_the_tool_started(tmp_path):
     stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
     for _ in range(50):
         # Gone, or a zombie nobody has reaped yet (no init in some containers).
-        if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+        try:
+            state = stat.read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):   # the second: it went between open and read
+            return
+        if state == "Z":
             return
         time.sleep(0.1)
     pytest.fail("the tool's child outlived the timeout")
