@@ -364,7 +364,7 @@ def _initial_inputs_for(conn, build: dict, registry) -> dict:
     """
     document_id = build["document_id"]
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT m.source_sha256, t.title FROM manuscripts m "
+        cur.execute("SELECT m.source_sha256, t.title, t.author, t.language FROM manuscripts m "
                     "JOIN titles t ON t.id = m.title_id WHERE m.id = %s", (document_id,))
         row = cur.fetchone()
 
@@ -405,7 +405,8 @@ def _initial_inputs_for(conn, build: dict, registry) -> dict:
 
     initial_inputs = {
         # The CAS path names the bytes, not the book.
-        "ingest": {"docx_path": str(cas_path), "title": row["title"]},
+        "ingest": {"docx_path": str(cas_path), "title": row["title"],
+                   "author": row["author"], "language": row["language"]},
         # E7.2: same bytes ingest consumes, off a separate root input under a
         # separate stage name -- runs in parallel, never feeds ingest.
         "manuscript-advisory": {"docx_path": str(cas_path)},

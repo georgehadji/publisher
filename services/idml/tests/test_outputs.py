@@ -5,6 +5,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import pytest
+
 # Add service paths for direct imports
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "idml"))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "epub"))
@@ -204,6 +206,17 @@ class TestONIXWriter:
             assert "ONIXMessage" in result.read_text()
             assert "3.0" in result.read_text()
     
+    @pytest.mark.parametrize("declared, code", [
+        ("en-US", "eng"), ("el-GR", "gre"), ("fr", "fre"), ("grc", "grc"), ("ell", "gre"),
+        ("zz", None), (None, None),
+    ])
+    def test_onix_language_is_a_three_letter_code_or_absent(self, tmp_path, declared, code):
+        from publisher_onix import ONIXWriter
+        metadata = {"title": "T", **({"language": declared} if declared else {})}
+        text = ONIXWriter({"metadata": metadata, "body": []}).write(tmp_path / "book").read_text(encoding="utf-8")
+        assert ("<Language>" in text) == (code is not None)
+        assert code is None or f"<LanguageCode>{code}</LanguageCode>" in text
+
     def test_onix_contains_title(self):
         from publisher_onix import ONIXWriter
         ast = {

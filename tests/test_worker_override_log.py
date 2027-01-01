@@ -42,7 +42,8 @@ class _Cursor:
 
     def fetchone(self):
         assert "FROM manuscripts" in self._sql
-        return {"source_sha256": hashlib.sha256(SOURCE).hexdigest(), "title": "The Quiet Harbour"}
+        return {"source_sha256": hashlib.sha256(SOURCE).hexdigest(), "title": "The Quiet Harbour",
+                "author": "A. Author", "language": "fr-FR"}
 
     def fetchall(self):
         assert "FROM override_ops" in self._sql and "ORDER BY seq" in self._sql
