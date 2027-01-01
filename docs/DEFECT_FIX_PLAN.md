@@ -14,8 +14,8 @@ the patch fixes only in part.
 
 ## H0 — Decisions
 
-The recommended answers to 1–4 were accepted on 2026-12-31. Question 5 is still open: it asks for a
-fact, not a choice. Until it is answered, the order in section 2 stands.
+The recommended answers to 1–4 were accepted on 2026-12-31. Question 5 asked for
+a fact, not a choice, and was answered on 2027-01-02. The order in section 2 stands.
 
 1. **Where does a book's language come from (DH30)?** *Recommended:* an optional `language` on the
    title. When it is absent, a mostly Greek text is `el-GR`; otherwise the language Word recorded for
@@ -34,7 +34,8 @@ fact, not a choice. Until it is answered, the order in section 2 stands.
    deliverable stays one file and `idml/1` keeps its meaning. The alternative is a zip with a
    `Links/` folder, which keeps pictures editable but changes what the API delivers.
 5. **Is the Temporal path in use anywhere (DH34)?** If it is, H6 comes first, before H1, and the two
-   secrets must be replaced.
+   secrets must be replaced. *Answer:* no, it has never run with real keys, so no secret has to be
+   replaced.
 
 ---
 
