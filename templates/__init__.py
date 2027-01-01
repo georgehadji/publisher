@@ -80,6 +80,13 @@ def complete_designspec(spec: dict | None) -> dict:
                             "height": trim["height"] * _MM_PER_IN, "unit": "mm"}
     return done
 
+
+def design_salt(inputs: dict) -> str:
+    """`cache_salt` of a stage that takes `designspec_path`: the house design and
+    the schema defaults. Also when a design is supplied: it is completed from
+    both, and its own file is already hashed as an input."""
+    return _json.dumps(complete_designspec(None), sort_keys=True)
+
 # ── Literary Novel (5.5x8.5, EB Garamond 12) ───────────────────────────
 
 LITERARY = {

@@ -29,8 +29,9 @@ from publisher_stages import (
     ArtifactRef as StageArtifactRef,
 )
 from publisher_cas import ContentAddressedStore, CasConfig, MediaType
-from publisher_idml import IDMLValidationError, IDMLWriter, validate_idml
-from profiles import resolve_profile
+from publisher_idml import PICTURE_FORMATS, IDMLValidationError, IDMLWriter, Picture, validate_idml
+from profiles import profile_salt, resolve_profile
+from templates import design_salt
 
 # Reused rather than re-implemented: same binary lookup and same subprocess
 # discipline (pinned SOURCE_DATE_EPOCH, timeouts, stderr surfaced in the error)
@@ -42,7 +43,8 @@ IDML_SCHEMA = "idml/1"
 
 @stage(
     name="idml",
-    version=9,   # v9: a book with equations is refused (ICML has none). v8: the HTML carries MathML. v7: layout from rendering.design_plan (same chapter-title size, gutter, alignment and fonts as CSS/Typst; no IDML-local defaults). v6: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages). v5: keep span: a paragraph's last two words never split in print (no runts). v2: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).
+    cache_salt=lambda inputs: profile_salt(inputs) + design_salt(inputs),
+    version=12,  # v12: pictures are embedded; line spacing is stated where InDesign reads it. v11: lists keep their numbers and bullets in InDesign. v10: the cache key includes the profile's content and the house design's; struck and underlined text kept. v9: a book with equations is refused (ICML has none). v8: the HTML carries MathML. v7: layout from rendering.design_plan (same chapter-title size, gutter, alignment and fonts as CSS/Typst; no IDML-local defaults). v6: notes carry over in document order (data-seq, paginate_stage.notes_in_document_order); no footnote-policy: line (it stranded lines: 27 widows, 23 one-line pages). v5: keep span: a paragraph's last two words never split in print (no runts). v2: footnotes render inside the paragraph that cites them (a lone call number no longer gets a line).
                  # v3: link hrefs are percent-encoded (rendering._safe_href).
                  # v4: long footnotes set in pieces, own note numbers (rendering.PrintNotes), footnote area capped.
     inputs={
@@ -115,7 +117,8 @@ def idml(ctx: StageCtx, doc_path: str | None = None, pagemap_path: str | None = 
     out_path = work / "book.idml"
 
     IDMLWriter(story_xml, title=book_identity(doc)["title"],
-               plan=design_plan(spec, profile), page_count=page_hint).write(out_path)
+               plan=design_plan(spec, profile), page_count=page_hint,
+               pictures=_pictures(html, ctx.cas_root, work)).write(out_path)
 
     # Validate the bytes that are about to be delivered, not a model of them.
     # A package that InDesign refuses is a failed build, not a shipped file the
@@ -155,6 +158,25 @@ def idml(ctx: StageCtx, doc_path: str | None = None, pagemap_path: str | None = 
             "paragraph_styles": float(summary["paragraph_styles"]),
         },
     )
+
+
+def _pictures(html: str, cas_root: str, work: Path) -> dict[str, Picture]:
+    """The book's pictures out of CAS, by the `src` the story links to."""
+    from PIL import Image
+    from stages.media import materialize_media
+    from stages.rendering import MEDIA_EXTENSIONS
+
+    types = {ext: media_type for media_type, ext in MEDIA_EXTENSIONS.items()}
+    pictures = {}
+    for path in materialize_media(html, cas_root, work):
+        media_type = types.get(path.suffix[1:], path.suffix)
+        if media_type not in PICTURE_FORMATS:
+            raise StageError(kind=ErrorKind.BAD_INPUT,
+                             message=f"figure {path.stem[:12]}... is {media_type}, which the InDesign "
+                                     "file cannot carry; re-save it as PNG, JPEG or TIFF")
+        with Image.open(path) as image:
+            pictures[f"media/{path.name}"] = Picture(path.read_bytes(), media_type, *image.size)
+    return pictures
 
 
 def _page_hint(pagemap_path: str | None) -> int:

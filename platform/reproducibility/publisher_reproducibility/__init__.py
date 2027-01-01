@@ -66,7 +66,7 @@ class ReproducibilityChecker:
             self.results.append({
                 "check": "manifest_valid",
                 "status": "pass",
-                "message": f"Manifest parsed: {manifest.get('buildId', 'unknown')}",
+                "message": "Manifest parsed",
             })
         except json.JSONDecodeError as e:
             self.results.append({

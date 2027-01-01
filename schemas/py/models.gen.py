@@ -498,9 +498,18 @@ class List_Attrs_ListType(str, Enum):
     UNORDERED = "unordered"
 
 
+class List_Attrs_NumberFormat(str, Enum):
+    DECIMAL = "decimal"
+    LOWER_ALPHA = "lower-alpha"
+    UPPER_ALPHA = "upper-alpha"
+    LOWER_ROMAN = "lower-roman"
+    UPPER_ROMAN = "upper-roman"
+
+
 class List_Attrs(BaseModel):
     listType: List_Attrs_ListType
     start: Optional[int] = Field(default=None)
+    numberFormat: Optional[List_Attrs_NumberFormat] = Field(default=None)
     tight: Optional[bool] = Field(default=None)
 
 
@@ -1895,7 +1904,6 @@ class BuildManifest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     schema_: BuildManifest_Schema = Field(..., alias="schema")
-    buildId: str
     tenantId: Optional[str] = Field(default=None)
     titleId: Optional[str] = Field(default=None)
     documentId: Optional[str] = Field(default=None)
@@ -1914,13 +1922,6 @@ class BuildManifest(BaseModel):
     startedAt: Optional[datetime] = Field(default=None)
     completedAt: Optional[datetime] = Field(default=None)
     version: Optional[int] = Field(default=None)
-
-    @field_validator("buildId")
-    @classmethod
-    def _validate_buildId(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and not re.match("^bld-[a-zA-Z0-9_-]+$", v):
-            raise ValueError("buildId does not match required pattern")
-        return v
 
 
 class ClassificationResult_Schema(str, Enum):

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -102,3 +103,28 @@ def test_sandbox_for_picks_the_real_sandbox_on_posix_and_in_process_elsewhere():
         assert isinstance(sandbox_for(), RlimitSubprocessSandbox)
     else:
         assert isinstance(sandbox_for(), InProcessSandbox)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX-only -- process groups")
+def test_a_timeout_also_kills_what_the_tool_started(tmp_path):
+    """DH24: soffice and friends fork; only the direct child used to die."""
+    import time
+
+    pid_file = tmp_path / "child.pid"
+    result = RlimitSubprocessSandbox().run(
+        ["sh", "-c", f"sleep 60 & echo $! > '{pid_file}'; wait"],
+        input_dir=tmp_path, output_dir=tmp_path, tier=SandboxTier.LIGHT,
+        budget=ResourceBudget(memory_mb=512, cpu_seconds=30, wall_clock_s=1),
+    )
+    assert result.reason == ExitReason.TIMEOUT
+    stat = Path(f"/proc/{int(pid_file.read_text())}/stat")
+    for _ in range(50):
+        # Gone, or a zombie nobody has reaped yet (no init in some containers).
+        try:
+            state = stat.read_text().rsplit(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):   # the second: it went between open and read
+            return
+        if state == "Z":
+            return
+        time.sleep(0.1)
+    pytest.fail("the tool's child outlived the timeout")

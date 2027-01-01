@@ -46,8 +46,8 @@ def test_cover_dimensions():
     spine = spine_width(300, 0.06)  # 18.0
     
     w, h = cover_dimensions(trim, spine, bleed)
-    # (152.4 + 6) * 2 + 18 = 334.8
-    assert w == pytest.approx(334.8, 0.1)
+    # 152.4 * 2 + 18 + 3 * 2 = 328.8: no bleed at the spine folds
+    assert w == pytest.approx(328.8, abs=0.01)
     # 228.6 + 6 = 234.6
     assert h == pytest.approx(234.6, 0.1)
 

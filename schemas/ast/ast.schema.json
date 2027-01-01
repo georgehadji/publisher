@@ -312,7 +312,8 @@
           "type": "object",
           "properties": {
             "listType": { "type": "string", "enum": ["ordered", "unordered"] },
-            "start": { "type": "integer", "minimum": 1 },
+            "start": { "type": "integer", "minimum": 0 },
+            "numberFormat": { "type": "string", "enum": ["decimal", "lower-alpha", "upper-alpha", "lower-roman", "upper-roman"] },
             "tight": { "type": "boolean" }
           },
           "required": ["listType"],

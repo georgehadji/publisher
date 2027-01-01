@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from publisher_structure.override_ops import _plain_text
 from publisher_structure.overrides import InapplicableOverride, OverrideOp, apply_overrides
 
 
@@ -113,3 +114,11 @@ def test_an_op_that_does_not_fit_is_reported_not_fatal_and_not_silent(op, ref, r
 
 def test_an_op_that_matches_nothing_is_an_orphan_left_to_the_api():
     assert apply_overrides(AST, [_op("split", "nowhere")]) is AST
+
+
+def test_a_block_with_an_equation_cannot_become_a_title():
+    """It crashed resolve with an AttributeError, on every later build of the book."""
+    block = {"type": "paragraph", "content": [{"type": "text", "text": "Let "},
+                                              {"type": "math", "content": "<math/>"}]}
+    with pytest.raises(InapplicableOverride):
+        _plain_text(block)
