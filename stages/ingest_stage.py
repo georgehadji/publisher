@@ -215,10 +215,11 @@ def _check_zip_limits(source: Path) -> None:
     # v11: a heading or paragraph ingest doubts carries `confidence` -- a
     # bold sub-heading's, a title back matter folded in, a title-like
     # paragraph nobody styled (B6).
-    version=14,  # v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
-    inputs={"docx_path": "raw-docx/1"},
+    version=15,  # v15: the book's title is an input, no longer the CAS file name (a hash). v14: Equation Editor / MathType OLE equations are read by LibreOffice (publisher_ingest.ole_math). v13: a number after a Word equation ("(1)") is dropped and the equation marked numbered.
+    inputs={"docx_path": "raw-docx/1", "title": "book-title/1"},
     outputs={"source": "raw-source/1"},
-    root_inputs=["docx_path"],
+    root_inputs=["docx_path", "title"],
+    optional_root_inputs=["title"],   # absent => the file name (local runs)
     implements="ingest",  # alternative to `acquire`; see module docstring
     toolchain=[],
     fixtures=None,
@@ -231,7 +232,7 @@ def _check_zip_limits(source: Path) -> None:
     queue="q.ingest",
     description="Convert an uploaded DOCX manuscript into the ast/1 source",
 )
-def ingest(ctx: StageCtx, docx_path: str | None = None) -> StageResult:
+def ingest(ctx: StageCtx, docx_path: str | None = None, title: str | None = None) -> StageResult:
     """
     Convert a tenant's DOCX (bytes stored in CAS by the upload route) into an
     ast/1 document, and store that as `raw-source/1` for the rest of the DAG.
@@ -281,7 +282,7 @@ def ingest(ctx: StageCtx, docx_path: str | None = None) -> StageResult:
         return str(cas.put(data, media_type=MediaType(media_type)).hash)
 
     try:
-        ast = docx_to_ast(source, manuscript_id=ctx.build_id, store_media=store_media,
+        ast = docx_to_ast(source, title=title, manuscript_id=ctx.build_id, store_media=store_media,
                           ole_mathml=_ole_equations(source, Path(ctx.work_dir)))
     except IngestError as e:
         raise StageError(

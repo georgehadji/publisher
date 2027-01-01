@@ -37,7 +37,7 @@ import psycopg2
 import psycopg2.extras
 import pytest
 
-from conftest import RUN_ID, TEST_CAS_ROOT, insert_build, set_manuscript_source
+from conftest import RUN_ID, TEST_CAS_ROOT, claim, insert_build, set_manuscript_source
 # conftest puts tests/ on sys.path, and pytest imports it before this module.
 from proc_control import kill_tree, new_session_kwargs
 
@@ -134,8 +134,7 @@ def test_unexpected_exception_records_failed_then_reraises(db, worker_module, mo
     monkeypatch.setattr(worker_module.DagExecutor, "execute", boom)
 
     with pytest.raises(ValueError, match="simulated engine bug"):
-        worker_module.run_build(db, {"id": build_id, "tenant_id": "test-tenant-u1-crash",
-                                     "document_id": ms_id, "profile_ids": ["Generic 6x9"]})
+        worker_module.run_build(db, claim(worker_module, db, build_id))
 
     with db.cursor() as cur:
         cur.execute("SELECT status, error_kind, error_message FROM builds WHERE id = %s", (build_id,))
@@ -160,3 +159,135 @@ def test_sigterm_stops_worker_cleanly(db, db_url):
         # the graceful SIGTERM path above is left exactly as it was.
         kill_tree(proc)
     assert code == 0, f"worker must exit 0 on SIGTERM, got {code}"
+
+
+def test_a_second_cache_put_replaces_the_entry(db, db_url):
+    """DH27, the worker's store: an entry whose blob is gone is repaired."""
+    from publisher_cache import PostgresCacheStore
+
+    store, key = PostgresCacheStore(db_url), f"test-{RUN_ID}-repair"
+    try:
+        store.put(key, "ingest", 1, {"source": "lost"})
+        store.put(key, "ingest", 1, {"source": "new"})
+        assert store.get(key)["output_refs"] == {"source": "new"}
+    finally:
+        with db.cursor() as cur:
+            cur.execute("DELETE FROM cache_index WHERE cache_key = %s", (key,))
+        db.commit()
+
+
+def _reclaim(db, worker_module, build_id: str) -> None:
+    """The build's lease runs out and another worker claims it."""
+    with db.cursor() as cur:
+        cur.execute("UPDATE builds SET lease_expires_at = now() - interval '1 minute' WHERE id = %s", (build_id,))
+    db.commit()
+    claim(worker_module, db, build_id)
+
+
+def _state(db, build_id: str) -> tuple:
+    with db.cursor() as cur:
+        cur.execute("SELECT status, error_kind, attempt, lease_expires_at FROM builds WHERE id = %s", (build_id,))
+        state = cur.fetchone()
+        cur.execute("SELECT stage_name, status FROM build_stages WHERE build_id = %s", (build_id,))
+        return (*state, cur.fetchall())
+
+
+def test_only_the_owner_can_change_a_build(db, worker_module, register_tenant):
+    """DH23: these updates named only the build, so a worker whose lease ran out
+    could renew, fail or complete a build that another worker was running."""
+    ms_id, build_id = register_tenant("u1-late"), f"test-{RUN_ID}-late"
+    insert_build(db, build_id, ms_id, "test-tenant-u1-late")
+    late = worker_module.Lease(build_id, claim(worker_module, db, build_id)["attempt"])
+    _reclaim(db, worker_module, build_id)
+    owner = worker_module.Lease(build_id, late.attempt + 1)
+
+    def refused() -> None:
+        before = _state(db, build_id)
+        for write in (lambda: worker_module._renew_lease(db, late),
+                      lambda: worker_module._fail(db, late, "infra", "late"),
+                      lambda: worker_module._complete(db, late)):
+            with pytest.raises(worker_module.LeaseLost):
+                write()
+            db.commit()
+        assert _state(db, build_id) == before
+
+    refused()
+    worker_module._complete(db, owner)
+    assert _state(db, build_id)[0] == "completed"
+    refused()
+
+
+@pytest.mark.parametrize("outcome", ["finishes", "fails"])
+def test_a_stage_that_ends_after_the_build_was_reclaimed_records_nothing(
+        db, worker_module, monkeypatch, make_docx, register_tenant, outcome):
+    """Through the real executor: it wraps an error from a callback in a
+    StageError, which must not become a failure of the new owner's build."""
+    ms_id, build_id = register_tenant(f"u1-{outcome}"), f"test-{RUN_ID}-{outcome}"
+    set_manuscript_source(db, ms_id, make_docx("RECLAIMED", f"The stage {outcome} late."))
+    insert_build(db, build_id, ms_id, f"test-tenant-u1-{outcome}")
+    build = claim(worker_module, db, build_id)
+
+    class Store(worker_module.PostgresCacheStore):
+        def get(self, key):     # the first thing a stage does
+            _reclaim(db, worker_module, build_id)
+            if outcome == "fails":
+                raise ValueError("the stage crashed")
+            return super().get(key)
+
+    monkeypatch.setattr(worker_module, "PostgresCacheStore", Store)
+    with pytest.raises(worker_module.LeaseLost):
+        worker_module.run_build(db, build)
+    status, error_kind, attempt, _lease, recorded = _state(db, build_id)
+    assert (status, error_kind, attempt, recorded) == ("running", None, build["attempt"] + 1, [])
+
+
+def test_a_connection_lost_while_claiming_does_not_end_the_worker(db, worker_module, monkeypatch):
+    """DH25: resetting the role on the dead connection raises InterfaceError,
+    which is not an OperationalError and used to escape the poll loop."""
+    claim, claims = worker_module._claim_build, []
+
+    class DyingCursor(psycopg2.extras.RealDictCursor):
+        def execute(self, *args):
+            with db.cursor() as cur:
+                cur.execute("SELECT pg_terminate_backend(%s)", (self.connection.get_backend_pid(),))
+            db.commit()
+            return super().execute(*args)
+
+    def claim_build(conn):
+        claims.append(conn)
+        if len(claims) == 2:
+            monkeypatch.setattr(worker_module, "_stop_requested", True)
+            return None
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg2.extras, "RealDictCursor", DyingCursor)
+            return claim(conn)
+
+    monkeypatch.setattr(worker_module, "_claim_build", claim_build)
+    monkeypatch.setattr(worker_module, "POLL_INTERVAL_S", 0.01)
+    handler = signal.getsignal(signal.SIGTERM)
+    try:
+        assert worker_module.main() == 0
+    finally:
+        signal.signal(signal.SIGTERM, handler)
+    assert len(claims) == 2, "it reconnected and polled again"
+
+
+def test_the_worker_s_own_role_can_read_the_title(db, db_url, worker_module, make_docx, register_tenant):
+    """DH3, migration 008. The other tests connect as the owner, who may read
+    everything; without the grant every production build would fail."""
+    tenant = "test-tenant-u1-title"
+    ms_id = register_tenant(tenant)
+    set_manuscript_source(db, ms_id, make_docx("Chapter 1", "Text."))
+    with db.cursor() as cur:
+        cur.execute("SELECT t.title FROM titles t JOIN manuscripts m ON m.title_id = t.id WHERE m.id = %s", (ms_id,))
+        title = cur.fetchone()[0]
+    db.commit()
+    conn = psycopg2.connect(db_url.replace("publisher:publisher@", "publisher_worker:x@"))
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        registry = worker_module.build_registry(worker_module._registry_config_from_env())
+        build = {"id": "b", "document_id": ms_id, "tenant_id": tenant, "profile_ids": ["Generic 6x9"]}
+        assert worker_module._initial_inputs_for(conn, build, registry)["ingest"]["title"] == title
+    finally:
+        conn.close()

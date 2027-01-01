@@ -81,8 +81,10 @@ from publisher_exec import plan
 from publisher_stages import Diagnostic, ErrorKind, StageError, build_registry
 from publisher_orchestration import discover_queues, ORCHESTRATOR_TASK_QUEUE
 from publisher_orchestration.temporal_runtime import (
-    STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivityOutput, run_workers)
+    CREDENTIAL_ENV, STAGE_ERROR, BuildWorkflow, BuildWorkflowInput, StageActivities,
+    StageActivityOutput, run_workers)
 from temporalio.client import Client
+from temporalio.common import WorkflowIDConflictPolicy
 from temporalio.exceptions import ApplicationError
 
 # Same env-parsed flag worker.py's own module scope reads -- both entry
@@ -111,7 +113,7 @@ def _queues_from_env() -> list[str]:
 
 def _stage_failure(exc: BaseException) -> dict | None:
     """What a refusing stage's `ApplicationError` carried (`publisher_orchestration.
-    temporal_runtime.run_stage_activity`), with its stage name, message and the
+    temporal_runtime.StageActivities.run_stage`), with its stage name, message and the
     outputs of the stages before it; None for any other failure."""
     while exc is not None:
         if isinstance(exc, ApplicationError) and exc.type == STAGE_ERROR and exc.details:
@@ -120,7 +122,7 @@ def _stage_failure(exc: BaseException) -> dict | None:
     return None
 
 
-def _record_outputs(conn, build_id: str, tenant_id: str, registry, order: list[str], results: dict,
+def _record_outputs(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], results: dict,
                     recorded: set[str] | None = None) -> None:
     """Record each finished stage not yet in `recorded` (and add it there)."""
     recorded = set() if recorded is None else recorded
@@ -130,36 +132,40 @@ def _record_outputs(conn, build_id: str, tenant_id: str, registry, order: list[s
             continue
         recorded.add(stage_name)
         decl = registry.get(stage_name)
-        worker._record_stage(
-            conn, build_id, tenant_id, stage_name, decl.version,
-            "completed", output.cache_hit, 0, output.metrics,
-            [Diagnostic.from_dict(w) for w in output.warnings],
-        )
-        for art in output.artifacts:
-            worker._record_artifact(
-                conn, build_id, tenant_id, art["kind"],
-                decl.outputs.get(art["kind"], ""), art["hash"],
-                art["media_type"], art["size"],
+        with conn:
+            worker._renew_lease(conn, lease)
+            worker._record_stage(
+                conn, lease.build_id, tenant_id, stage_name, decl.version,
+                "completed", output.cache_hit, 0, output.metrics,
+                [Diagnostic.from_dict(w) for w in output.warnings],
             )
+            for art in output.artifacts:
+                worker._record_artifact(
+                    conn, lease.build_id, tenant_id, art["kind"],
+                    decl.outputs.get(art["kind"], ""), art["hash"],
+                    art["media_type"], art["size"],
+                )
 
 
-def _record_failure(conn, build_id: str, tenant_id: str, registry, order: list[str], failure: dict,
+def _record_failure(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], failure: dict,
                     recorded: set[str] | None = None) -> None:
-    _record_outputs(conn, build_id, tenant_id, registry, order,
+    _record_outputs(conn, lease, tenant_id, registry, order,
                     {k: StageActivityOutput(**v) for k, v in failure["completed"].items()}, recorded)
     decl = registry.get(failure["stage"])
-    worker._record_stage(
-        conn, build_id, tenant_id, failure["stage"], decl.version, "failed", False, 0,
-        {"error_kind": failure["kind"], "error": failure["message"]},
-        [Diagnostic.from_dict(d) for d in failure["diagnostics"]],
-    )
-    for art in failure["artifacts"]:
-        worker._record_artifact(conn, build_id, tenant_id, art["kind"],
-                                decl.outputs.get(art["kind"], ""), art["hash"],
-                                art["media_type"], art["size"])
+    with conn:
+        worker._renew_lease(conn, lease)
+        worker._record_stage(
+            conn, lease.build_id, tenant_id, failure["stage"], decl.version, "failed", False, 0,
+            {"error_kind": failure["kind"], "error": failure["message"]},
+            [Diagnostic.from_dict(d) for d in failure["diagnostics"]],
+        )
+        for art in failure["artifacts"]:
+            worker._record_artifact(conn, lease.build_id, tenant_id, art["kind"],
+                                    decl.outputs.get(art["kind"], ""), art["hash"],
+                                    art["media_type"], art["size"])
 
 
-async def _record_progress(conn, build_id: str, tenant_id: str, registry, order: list[str], handle,
+async def _record_progress(conn, lease: worker.Lease, tenant_id: str, registry, order: list[str], handle,
                            recorded: set[str]) -> None:
     """Record the stages the running workflow has finished since the last look,
     so the SSE feed and GET /v1/builds/:id follow the build. Best effort: a
@@ -170,11 +176,33 @@ async def _record_progress(conn, build_id: str, tenant_id: str, registry, order:
     except Exception as e:
         worker._log_info("progress query failed", error=f"{type(e).__name__}: {e}")
         return
-    _record_outputs(conn, build_id, tenant_id, registry, order, done, recorded)
+    _record_outputs(conn, lease, tenant_id, registry, order, done, recorded)
+
+
+def _workflow_input(build_id: str, registry, order: list[str], initial_inputs: dict) -> BuildWorkflowInput:
+    """What Temporal stores in its history, so it names credentials and never
+    holds one (CREDENTIAL_ENV)."""
+    credentials = {
+        stage: [name for name in inputs if registry.get(stage).inputs.get(name) in CREDENTIAL_ENV]
+        for stage, inputs in initial_inputs.items() if stage in order
+    }
+    return BuildWorkflowInput(
+        build_id=build_id,
+        order=list(order),
+        initial_inputs={stage: {name: value for name, value in initial_inputs[stage].items() if name not in names}
+                        for stage, names in credentials.items()},
+        credentials_by_stage=credentials,
+        cas_root=str(worker.CAS_ROOT),
+        queue_by_stage={name: registry.get(name).queue for name in order},
+        timeout_by_stage={name: registry.get(name).timeout_s for name in order},
+    )
 
 
 async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
+    """Raises worker.LeaseLost once another worker has claimed the build. The
+    workflow is left running: its new owner attaches to it."""
     build_id = build["id"]
+    lease = worker.Lease(build_id, build["attempt"])
     tenant_id = build["tenant_id"]
     worker._CURRENT_BUILD.clear()
     worker._CURRENT_BUILD["build_id"] = build_id
@@ -185,7 +213,7 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     try:
         initial_inputs = worker._initial_inputs_for(conn, build, registry)
     except StageError as e:
-        worker._fail(conn, build_id, e.kind.value, e.message)
+        worker._fail(conn, lease, e.kind.value, e.message)
         return
 
     execution_plan = plan(registry, initial_inputs)
@@ -193,28 +221,18 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
     # ever starting a workflow is strictly cheaper and just as correct.
     if "package" not in execution_plan.order:
         worker._fail(
-            conn, build_id, ErrorKind.ENGINE_BUG.value,
+            conn, lease, ErrorKind.ENGINE_BUG.value,
             f"terminal stage 'package' did not appear in the execution plan "
             f"({len(execution_plan.order)} stages planned) -- refusing to "
             "run without a preflight verdict and package report",
         )
         return
 
-    queue_by_stage = {name: registry.get(name).queue for name in execution_plan.order}
-    timeout_by_stage = {name: registry.get(name).timeout_s for name in execution_plan.order}
-    wf_input = BuildWorkflowInput(
-        build_id=build_id,
-        order=list(execution_plan.order),
-        initial_inputs=initial_inputs,
-        cas_root=str(worker.CAS_ROOT),
-        database_url=worker._dsn(),
-        queue_by_stage=queue_by_stage,
-        timeout_by_stage=timeout_by_stage,
-    )
-
     handle = await client.start_workflow(
-        BuildWorkflow.run, wf_input,
+        BuildWorkflow.run, _workflow_input(build_id, registry, execution_plan.order, initial_inputs),
         id=f"build-{build_id}", task_queue=ORCHESTRATOR_TASK_QUEUE,
+        # A build reclaimed after this process restarted may still be running.
+        id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
     )
 
     recorded: set[str] = set()
@@ -228,33 +246,30 @@ async def _run_build_via_temporal(conn, build: dict, client: Client) -> None:
                 break
             except asyncio.TimeoutError:
                 if time.monotonic() - last_renewal >= worker.LEASE_RENEW_S:
-                    worker._renew_lease(conn, build_id)
+                    with conn:
+                        worker._renew_lease(conn, lease)
                     last_renewal = time.monotonic()
-                await _record_progress(conn, build_id, tenant_id, registry, execution_plan.order,
+                await _record_progress(conn, lease, tenant_id, registry, execution_plan.order,
                                        handle, recorded)
+    except worker.LeaseLost:
+        raise
     except Exception as e:
         failure = _stage_failure(e)
         if failure is None:
-            worker._fail(conn, build_id, worker.INTERNAL, f"{type(e).__name__}: {e}")
+            worker._fail(conn, lease, worker.INTERNAL, f"{type(e).__name__}: {e}")
             worker._log_info("build failed via temporal workflow", error=str(e))
             return
         # A stage refused or failed: record what the Postgres path does -- the
         # stages that finished, a failed row for this one with its diagnostics,
         # and a gate's verdict (preflight's report) -- then the build's own kind.
-        _record_failure(conn, build_id, tenant_id, registry, execution_plan.order, failure, recorded)
-        worker._fail(conn, build_id, failure["kind"], failure["message"])
+        _record_failure(conn, lease, tenant_id, registry, execution_plan.order, failure, recorded)
+        worker._fail(conn, lease, failure["kind"], failure["message"])
         worker._log_info("build failed", error_kind=failure["kind"], error=failure["message"])
         return
 
-    _record_outputs(conn, build_id, tenant_id, registry, execution_plan.order, results, recorded)
+    _record_outputs(conn, lease, tenant_id, registry, execution_plan.order, results, recorded)
 
-    with conn.cursor() as cur:
-        cur.execute(
-            "UPDATE builds SET status = 'completed', completed_at = now() WHERE id = %s",
-            (build_id,),
-        )
-        worker._notify(conn, build_id, {"status": "completed"})
-        conn.commit()
+    worker._complete(conn, lease)
     worker._log_info("build completed via temporal", stages=len(results))
 
 
@@ -280,16 +295,23 @@ async def _claim_loop(client: Client) -> int:
                     cur.execute("SELECT set_config('app.tenant_id', %s, false)", (build["tenant_id"],))
                 conn.commit()
                 await _run_build_via_temporal(conn, build, client)
-                worker._CURRENT_BUILD.clear()
                 continue
-        except psycopg2.OperationalError as e:
+        except worker.LeaseLost as e:
+            worker._log_info("another worker took over the build, leaving it", lease=str(e))
+        except (psycopg2.OperationalError, psycopg2.InterfaceError) as e:
             worker._log_info("lost the database mid-poll, reconnecting", error=str(e))
         finally:
+            worker._CURRENT_BUILD.clear()
             conn.close()
         if worker._stop_requested:
             worker._log_info("SIGTERM received after build -- exiting cleanly")
             return 0
         await asyncio.sleep(worker.POLL_INTERVAL_S * (0.5 + random.random()))
+
+
+async def _until_stopped() -> None:
+    while not worker._stop_requested:
+        await asyncio.sleep(1)
 
 
 async def main() -> int:
@@ -299,39 +321,27 @@ async def main() -> int:
         address=TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE,
     )
 
-    if ROLE == "worker":
-        queues = _queues_from_env()
-        if not queues:
-            raise RuntimeError(
-                "PUBLISHER_TEMPORAL_ROLE=worker requires PUBLISHER_TEMPORAL_QUEUES "
-                "(comma-separated, e.g. 'q.composition,q.render.html')"
-            )
-        await run_workers(TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, queues, host_orchestrator=False)
-        return 0
-
-    if ROLE not in ("all", "orchestrator"):
+    if ROLE not in ("all", "orchestrator", "worker"):
         raise RuntimeError(
             f"PUBLISHER_TEMPORAL_ROLE={ROLE!r} is not one of all|orchestrator|worker"
         )
-
-    client = await Client.connect(TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE)
     if ROLE == "all":
-        registry = build_registry(worker._registry_config_from_env())
-        host_queues = list(discover_queues(registry))
+        queues = list(discover_queues(build_registry(worker._registry_config_from_env())))
     else:
-        host_queues = _queues_from_env()
+        queues = _queues_from_env()
+    if ROLE == "worker" and not queues:
+        raise RuntimeError(
+            "PUBLISHER_TEMPORAL_ROLE=worker requires PUBLISHER_TEMPORAL_QUEUES "
+            "(comma-separated, e.g. 'q.composition,q.render.html')"
+        )
 
-    worker_task = asyncio.create_task(
-        run_workers(TEMPORAL_ADDRESS, TEMPORAL_NAMESPACE, host_queues, host_orchestrator=True)
+    activities = StageActivities(worker._dsn())
+    client = await Client.connect(TEMPORAL_ADDRESS, namespace=TEMPORAL_NAMESPACE)
+    await run_workers(
+        client, queues, activities,
+        _until_stopped() if ROLE == "worker" else _claim_loop(client),
+        host_orchestrator=ROLE != "worker",
     )
-    claim_task = asyncio.create_task(_claim_loop(client))
-    done, pending = await asyncio.wait({worker_task, claim_task}, return_when=asyncio.FIRST_COMPLETED)
-    for t in pending:
-        t.cancel()
-    for t in done:
-        exc = t.exception()
-        if exc is not None:
-            raise exc
     return 0
 
 
